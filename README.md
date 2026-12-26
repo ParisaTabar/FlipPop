@@ -19,4 +19,3 @@ python FlipPop.py
 Windows Installer
 Download FlipPop_Setup.exe from the Releases page.
 
-https://gemini.google.com/app/9e8da43a28281352#:~:text=txt%0Apython%20FlipPop.py-,Windows%20Installer,from%20the%20Releases%20page.,-%D8%AA%D8%A3%DB%8C%DB%8C%D8%AF%20%D9%85%D9%88%D9%81%D9%82%DB%8C%D8%AA%3A%20%D9%87%D8%B1
