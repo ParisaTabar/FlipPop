@@ -6,7 +6,22 @@ import threading
 import time
 from pathlib import Path
 
-from config import IGNORED_DIRS, is_autostart_enabled, set_windows_autostart
+from config import (
+    IGNORED_DIRS,
+    is_autostart_enabled,
+    is_text_lang_compatible,
+    normalize_lang_code,
+    set_windows_autostart,
+)
+
+# FSRS-5 default optimized weights (19 parameters)
+FSRS_W = (
+    0.40255, 1.18385, 3.173, 15.69105, 7.1949, 0.5345, 1.4604, 0.0046,
+    1.54575, 0.1192, 1.01925, 1.9395, 0.11, 0.29605, 2.2698, 0.2315,
+    2.9898, 0.51655, 0.6621,
+)
+FSRS_DECAY = -0.5
+FSRS_FACTOR = 19.0 / 81.0
 
 
 class VocabDB:
@@ -14,7 +29,7 @@ class VocabDB:
         self.lock = threading.Lock()
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
-        self._file_cache = {}  # {path_str: (mtime_ns, size)} for low-CPU syncing
+        self._file_cache = {}
         self._init_schema()
 
     def _init_schema(self):
@@ -22,6 +37,8 @@ class VocabDB:
             cur = self.conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL;")
             cur.execute("PRAGMA synchronous=NORMAL;")
+            cur.execute("PRAGMA temp_store=MEMORY;")
+            cur.execute("PRAGMA cache_size=-8000;")
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS cards (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,21 +82,27 @@ class VocabDB:
 
             defaults = {
                 "ui_lang": "en",
+                "theme": "light",
                 "interval_min": "8",
                 "read_sec": "3",
-                "bidirectional": "1",
+                "card_order": "bidirectional",
+                "voice_persona": "female",
                 "auto_hide": "1",
                 "default_front_lang": "en",
                 "default_back_lang": "fa",
+                "third_lang_enabled": "0",
+                "default_extra_lang": "de",
+                "desired_retention": "0.90",
                 "watch_folder": default_watch,
                 "idle_limit_sec": "180",
                 "next_popup_ts": "0",
+                "popup_x": "",
+                "popup_y": "",
                 "autostart_initialized": "0",
             }
             for k, v in defaults.items():
                 cur.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
 
-            # Enable Windows autostart by default on first run
             row_init = cur.execute("SELECT value FROM settings WHERE key='autostart_initialized'").fetchone()
             if row_init and row_init["value"] == "0":
                 set_windows_autostart(True)
@@ -89,6 +112,14 @@ class VocabDB:
                 self._ensure_deck_unlocked(cur, r["tag"])
 
             self.conn.commit()
+
+    def close(self):
+        with self.lock:
+            try:
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                self.conn.close()
+            except Exception:
+                pass
 
     def _ensure_deck_unlocked(self, cur, name: str):
         name = (name or "General").strip() or "General"
@@ -113,13 +144,169 @@ class VocabDB:
             self.conn.execute("REPLACE INTO settings(key, value) VALUES (?, ?)", (key, str(value)))
             self.conn.commit()
 
+    def check_language_mismatch(self, front_lang: str, back_lang: str) -> dict:
+        """
+        Detects BOTH:
+        1) meta_decks: enabled decks whose stored front_lang/back_lang differ from selected settings
+        2) content_decks: enabled decks whose actual card text script conflicts with card's language
+           (e.g., German Latin word stored under Persian 'fa' language -> wrong accent!)
+        """
+        fl = normalize_lang_code(front_lang, "en")
+        bl = normalize_lang_code(back_lang, "fa")
+        meta_set = set()
+        content_set = set()
+        with self.lock:
+            rows = self.conn.execute(
+                """SELECT c.tag, c.front, c.back, c.front_lang, c.back_lang
+                   FROM cards c
+                   LEFT JOIN decks d ON c.tag = d.name
+                   WHERE COALESCE(d.enabled, 1) = 1"""
+            ).fetchall()
+            for r in rows:
+                tag = r["tag"]
+                c_fl = normalize_lang_code(r["front_lang"], "en")
+                c_bl = normalize_lang_code(r["back_lang"], "fa")
+                if c_fl.lower() != fl.lower() or c_bl.lower() != bl.lower():
+                    meta_set.add(tag)
+                if (not is_text_lang_compatible(r["front"], c_fl)) or (not is_text_lang_compatible(r["back"], c_bl)):
+                    content_set.add(tag)
+        all_decks = sorted(meta_set | content_set)
+        return {
+            "meta_decks": sorted(meta_set),
+            "content_decks": sorted(content_set),
+            "all_decks": all_decks,
+            "has_mismatch": bool(all_decks),
+        }
+
+    def _update_watch_file_lang_header(self, deck_name: str, front_lang: str, back_lang: str):
+        try:
+            folder = Path(self.get_setting("watch_folder", ""))
+            if not folder.exists() or not folder.is_dir():
+                return
+            if " / " in deck_name:
+                sub, stem = deck_name.split(" / ", 1)
+                target = folder / sub / f"{stem}.txt"
+            else:
+                target = folder / f"{deck_name}.txt"
+            if not target.exists():
+                return
+            lines = target.read_text(encoding="utf-8", errors="ignore").splitlines()
+            new_header = f"#lang:{front_lang}>{back_lang}"
+            if lines and lines[0].strip().lower().startswith("#lang:"):
+                lines[0] = new_header
+            else:
+                lines.insert(0, new_header)
+            target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            st = target.stat()
+            self._file_cache[str(target)] = (st.st_mtime_ns, st.st_size)
+        except Exception:
+            pass
+
+    def update_deck_languages(self, front_lang: str, back_lang: str, deck_name: str = "") -> int:
+        fl = normalize_lang_code(front_lang, "en")
+        bl = normalize_lang_code(back_lang, "fa")
+        affected_decks = []
+        with self.lock:
+            if deck_name:
+                cur = self.conn.execute(
+                    "UPDATE cards SET front_lang=?, back_lang=? WHERE tag=?",
+                    (fl, bl, deck_name),
+                )
+                affected_decks = [deck_name]
+            else:
+                rows = self.conn.execute("SELECT name FROM decks WHERE enabled=1").fetchall()
+                affected_decks = [r["name"] for r in rows]
+                cur = self.conn.execute(
+                    """UPDATE cards
+                       SET front_lang=?, back_lang=?
+                       WHERE tag IN (SELECT name FROM decks WHERE enabled=1)""",
+                    (fl, bl),
+                )
+            updated = cur.rowcount
+            self.conn.commit()
+        for dn in affected_decks:
+            self._update_watch_file_lang_header(dn, fl, bl)
+        return updated
+
+    def auto_fix_deck_voice_languages(self, deck_name: str = "") -> dict:
+        """
+        Smartly fixes cards whose front/back text scripts are inverted relative to front_lang/back_lang
+        (e.g. German word stored with front_lang='fa' and back_lang='de' -> flips languages to de>fa).
+        """
+        fixed = 0
+        fixed_pair = None
+        affected_decks = set()
+        with self.lock:
+            if deck_name:
+                rows = self.conn.execute(
+                    "SELECT id, tag, front, back, front_lang, back_lang FROM cards WHERE tag=?",
+                    (deck_name,),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    """SELECT c.id, c.tag, c.front, c.back, c.front_lang, c.back_lang
+                       FROM cards c
+                       LEFT JOIN decks d ON c.tag = d.name
+                       WHERE COALESCE(d.enabled, 1) = 1"""
+                ).fetchall()
+            for r in rows:
+                c_fl = normalize_lang_code(r["front_lang"], "en")
+                c_bl = normalize_lang_code(r["back_lang"], "fa")
+                front_ok = is_text_lang_compatible(r["front"], c_fl)
+                back_ok = is_text_lang_compatible(r["back"], c_bl)
+                if (not front_ok) or (not back_ok):
+                    # Check if swapping front_lang <-> back_lang resolves the script mismatch
+                    if is_text_lang_compatible(r["front"], c_bl) and is_text_lang_compatible(r["back"], c_fl):
+                        self.conn.execute(
+                            "UPDATE cards SET front_lang=?, back_lang=? WHERE id=?",
+                            (c_bl, c_fl, r["id"]),
+                        )
+                        fixed += 1
+                        fixed_pair = (c_bl, c_fl)
+                        affected_decks.add((r["tag"], c_bl, c_fl))
+            self.conn.commit()
+        for dn, fl, bl in affected_decks:
+            self._update_watch_file_lang_header(dn, fl, bl)
+        return {"fixed": fixed, "pair": fixed_pair}
+
+    def swap_deck_front_back(self, deck_name: str = "") -> int:
+        swapped = 0
+        with self.lock:
+            if deck_name:
+                rows = self.conn.execute(
+                    "SELECT id, front, back, front_lang, back_lang FROM cards WHERE tag=?",
+                    (deck_name,),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    """SELECT c.id, c.front, c.back, c.front_lang, c.back_lang
+                       FROM cards c
+                       LEFT JOIN decks d ON c.tag = d.name
+                       WHERE COALESCE(d.enabled, 1) = 1"""
+                ).fetchall()
+            for r in rows:
+                try:
+                    self.conn.execute(
+                        """UPDATE cards
+                           SET front=?, back=?, front_lang=?, back_lang=?
+                           WHERE id=?""",
+                        (r["back"], r["front"], r["back_lang"], r["front_lang"], r["id"]),
+                    )
+                    swapped += 1
+                except sqlite3.IntegrityError:
+                    continue
+            self.conn.commit()
+        return swapped
+
     def list_decks(self) -> list:
         now = time.time()
         with self.lock:
             rows = self.conn.execute(
                 """SELECT d.name, d.enabled, d.sort_order,
                           COUNT(c.id) AS total_cards,
-                          SUM(CASE WHEN c.due_ts <= ? THEN 1 ELSE 0 END) AS due_cards
+                          SUM(CASE WHEN c.due_ts <= ? THEN 1 ELSE 0 END) AS due_cards,
+                          MIN(c.front_lang) AS front_lang,
+                          MIN(c.back_lang) AS back_lang
                    FROM decks d
                    LEFT JOIN cards c ON c.tag = d.name
                    GROUP BY d.name
@@ -134,6 +321,8 @@ class VocabDB:
                     "sort_order": r["sort_order"],
                     "total": r["total_cards"] or 0,
                     "due": r["due_cards"] or 0,
+                    "front_lang": r["front_lang"] or "en",
+                    "back_lang": r["back_lang"] or "fa",
                 }
                 for r in rows
             ]
@@ -168,6 +357,34 @@ class VocabDB:
             self.conn.execute("DELETE FROM decks WHERE name=?", (name,))
             self.conn.commit()
 
+    def _add_card_unlocked(
+        self, cur, front: str, back: str, extra: str, front_lang: str,
+        back_lang: str, tag: str, synonyms: str, example: str, now_ts: float
+    ) -> bool:
+        front, back = front.strip(), back.strip()
+        if not front or not back:
+            return False
+        fl = normalize_lang_code(front_lang, "en")
+        bl = normalize_lang_code(back_lang, "fa")
+        extra = (extra or "").strip()
+        synonyms = (synonyms or "").strip()
+        example = (example or "").strip()
+        tag = (tag or "Manual").strip() or "Manual"
+        self._ensure_deck_unlocked(cur, tag)
+        cur.execute(
+            """INSERT INTO cards(front, back, extra, synonyms, example, front_lang, back_lang, tag, due_ts)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(front, back) DO UPDATE SET
+                 front_lang = excluded.front_lang,
+                 back_lang = excluded.back_lang,
+                 extra = CASE WHEN excluded.extra != '' THEN excluded.extra ELSE cards.extra END,
+                 synonyms = CASE WHEN excluded.synonyms != '' THEN excluded.synonyms ELSE cards.synonyms END,
+                 example = CASE WHEN excluded.example != '' THEN excluded.example ELSE cards.example END
+            """,
+            (front, back, extra, synonyms, example, fl, bl, tag, now_ts),
+        )
+        return cur.rowcount > 0
+
     def add_card(
         self,
         front: str,
@@ -179,28 +396,13 @@ class VocabDB:
         synonyms: str = "",
         example: str = "",
     ) -> bool:
-        front, back = front.strip(), back.strip()
-        if not front or not back:
-            return False
-        extra = (extra or "").strip()
-        synonyms = (synonyms or "").strip()
-        example = (example or "").strip()
-        tag = (tag or "Manual").strip() or "Manual"
         with self.lock:
             cur = self.conn.cursor()
-            self._ensure_deck_unlocked(cur, tag)
-            cur.execute(
-                """INSERT INTO cards(front, back, extra, synonyms, example, front_lang, back_lang, tag, due_ts)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(front, back) DO UPDATE SET
-                     extra = CASE WHEN excluded.extra != '' THEN excluded.extra ELSE cards.extra END,
-                     synonyms = CASE WHEN excluded.synonyms != '' THEN excluded.synonyms ELSE cards.synonyms END,
-                     example = CASE WHEN excluded.example != '' THEN excluded.example ELSE cards.example END
-                """,
-                (front, back, extra, synonyms, example, front_lang, back_lang, tag, time.time()),
+            ok = self._add_card_unlocked(
+                cur, front, back, extra, front_lang, back_lang, tag, synonyms, example, time.time()
             )
             self.conn.commit()
-            return cur.rowcount > 0
+            return ok
 
     def delete_card(self, card_id: int):
         with self.lock:
@@ -237,62 +439,77 @@ class VocabDB:
     def import_text_lines(self, lines: list, tag: str, front_lang: str = "en", back_lang: str = "fa") -> int:
         added = 0
         sep = ";"
-        for raw in lines:
-            line = raw.strip().lstrip("\ufeff")
-            if not line or line.startswith("```"):
-                continue
-            if line.startswith("#"):
-                low = line.lower()
-                if "tab" in low:
-                    sep = "\t"
-                m = re.match(r"#lang\s*:\s*(en|de|fa)\s*[-–>]\s*(en|de|fa)", low)
-                if m:
-                    front_lang, back_lang = m.group(1), m.group(2)
-                continue
-            if sep in line:
-                parts = [p.strip() for p in line.split(sep)]
-            elif "\t" in line:
-                parts = [p.strip() for p in line.split("\t")]
-            elif "," in line:
-                parts = [p.strip() for p in line.split(",")]
-            else:
-                continue
+        fl = normalize_lang_code(front_lang, "en")
+        bl = normalize_lang_code(back_lang, "fa")
+        now_ts = time.time()
+        with self.lock:
+            cur = self.conn.cursor()
+            for raw in lines:
+                line = raw.strip().lstrip("\ufeff")
+                if not line or line.startswith("```") or set(line) <= {"-", "_", "="}:
+                    continue
+                if line.startswith("#"):
+                    low = line.lower()
+                    if "tab" in low:
+                        sep = "\t"
+                    m = re.match(r"#lang\s*:\s*([a-zA-Z\-]+)\s*[-–>]\s*([a-zA-Z\-]+)", line, re.IGNORECASE)
+                    if m:
+                        fl = normalize_lang_code(m.group(1), fl)
+                        bl = normalize_lang_code(m.group(2), bl)
+                    continue
 
-            if len(parts) >= 2:
-                front = parts[0]
-                back = parts[1]
-                extra = parts[2] if len(parts) >= 3 else ""
-                synonyms = parts[3] if len(parts) >= 4 else ""
-                example = " | ".join(parts[4:]) if len(parts) >= 5 else ""
-                if self.add_card(front, back, extra, front_lang, back_lang, tag, synonyms, example):
-                    added += 1
+                cleaned_line = re.sub(r"^(?:\d+[\.\)]\s+|[-•]\s+)", "", line)
+
+                if sep in cleaned_line:
+                    parts = [p.strip() for p in cleaned_line.split(sep)]
+                elif "\t" in cleaned_line:
+                    parts = [p.strip() for p in cleaned_line.split("\t")]
+                elif "|" in cleaned_line:
+                    parts = [p.strip() for p in cleaned_line.split("|")]
+                elif "," in cleaned_line:
+                    parts = [p.strip() for p in cleaned_line.split(",")]
+                else:
+                    continue
+
+                if len(parts) >= 2:
+                    front = parts[0]
+                    back = parts[1]
+                    if front.lower() in ("word", "front", "term", "source") and back.lower() in ("meaning", "back", "translation", "target"):
+                        continue
+                    extra = parts[2] if len(parts) >= 3 else ""
+                    synonyms = parts[3] if len(parts) >= 4 else ""
+                    example = " | ".join(parts[4:]) if len(parts) >= 5 else ""
+                    if self._add_card_unlocked(cur, front, back, extra, fl, bl, tag, synonyms, example, now_ts):
+                        added += 1
+            self.conn.commit()
         return added
 
     def create_deck_file_from_text(self, deck_name: str, content: str, front_lang: str, back_lang: str) -> dict:
+        fl = normalize_lang_code(front_lang, "en")
+        bl = normalize_lang_code(back_lang, "fa")
         clean_name = re.sub(r'[<>:"/\\|?*]+', "_", (deck_name or "").strip()) or f"Level_{int(time.time())}"
         folder = Path(self.get_setting("watch_folder", ""))
         if not folder or not str(folder).strip():
             folder = Path.home() / "Documents" / "FlipPop_Lists"
         folder.mkdir(parents=True, exist_ok=True)
 
-        # Clean markdown fences if user pasted directly from an AI chat
         raw_lines = [ln for ln in (content or "").splitlines() if not ln.strip().startswith("```")]
-        has_header = any(ln.strip().lower().startswith("#lang:") for ln in raw_lines[:3])
-        final_text = (f"#lang:{front_lang}>{back_lang}\n" if not has_header else "") + "\n".join(raw_lines).strip() + "\n"
+        body_lines = [ln for ln in raw_lines if not ln.strip().lower().startswith("#lang:")]
+        final_text = f"#lang:{fl}>{bl}\n" + "\n".join(body_lines).strip() + "\n"
 
         target_file = folder / f"{clean_name}.txt"
         target_file.write_text(final_text, encoding="utf-8")
         st = target_file.stat()
         self._file_cache[str(target_file)] = (st.st_mtime_ns, st.st_size)
 
-        count = self.import_text_lines(final_text.splitlines(), clean_name, front_lang, back_lang)
+        count = self.import_text_lines(body_lines, clean_name, fl, bl)
         return {"count": count, "file": target_file.name, "deck": clean_name}
 
     def sync_watch_folder(self, force: bool = False) -> int:
         folder = Path(self.get_setting("watch_folder", ""))
         if not folder.exists() or not folder.is_dir():
             return 0
-        fl = self.get_setting("default_front_lang", "de")
+        fl = self.get_setting("default_front_lang", "en")
         bl = self.get_setting("default_back_lang", "fa")
         total = 0
 
@@ -368,11 +585,7 @@ class VocabDB:
             return dict(row) if row else None
 
     def review_card(self, card_id: int, rating: int):
-        """
-        FSRS v4.5-inspired power-law forgetting curve:
-          R(t, S) = (1 + t / (9 * S))^-1
-          rating: 1=Again, 2=Hard, 3=Good, 4=Easy
-        """
+        rating = max(1, min(4, int(rating)))
         with self.lock:
             row = self.conn.execute("SELECT * FROM cards WHERE id=?", (int(card_id),)).fetchone()
             if not row:
@@ -383,37 +596,60 @@ class VocabDB:
             reps = int(row["reps"])
             lapses = int(row["lapses"])
             rev = int(row["reverse"])
-            bidir_row = self.conn.execute("SELECT value FROM settings WHERE key='bidirectional'").fetchone()
-            bidir = (bidir_row["value"] == "1") if bidir_row else True
 
-            # Difficulty update with mean reversion toward D0 = 5.0
-            d_delta = {1: 1.35, 2: 0.55, 3: -0.10, 4: -0.75}[rating]
-            d = 0.05 * 5.0 + 0.95 * (d + d_delta)
-            d = max(1.0, min(10.0, d))
+            order_row = self.conn.execute("SELECT value FROM settings WHERE key='card_order'").fetchone()
+            card_order = order_row["value"] if order_row else "bidirectional"
+            ret_row = self.conn.execute("SELECT value FROM settings WHERE key='desired_retention'").fetchone()
+            desired_retention = max(0.75, min(0.97, float(ret_row["value"]) if ret_row else 0.90))
 
-            if rating == 1:  # Again (lapse)
-                lapses += 1
-                reps = 0
-                s = max(0.25, s * 0.28) if s > 0 else 0.25
-                next_due = now + 8 * 60  # re-test in 8 minutes
+            if reps == 0:
+                s = FSRS_W[rating - 1]
+                d = min(10.0, max(1.0, FSRS_W[4] - math.exp(FSRS_W[5] * (rating - 1)) + 1.0))
             else:
-                if reps == 0:
-                    s = {2: 0.55, 3: 1.0, 4: 3.6}[rating]
-                else:
-                    elapsed = max(0.05, (now - float(row["last_review_ts"] or now)) / 86400.0)
-                    retrievability = math.pow(1.0 + elapsed / (9.0 * max(0.25, s)), -1.0)
-                    # Higher growth when recall succeeds near lower retrievability (desirable difficulty)
-                    s_inc = (
-                        math.exp(0.18 * (11.0 - d))
-                        * math.pow(max(0.25, s), -0.15)
-                        * (math.exp(0.95 * (1.0 - retrievability)) - 1.0)
-                    )
-                    rating_mult = {2: 0.72, 3: 1.0, 4: 1.35}[rating]
-                    s = min(365.0, max(s + 0.4, s * (1.0 + s_inc * rating_mult)))
-                reps += 1
-                next_due = now + s * 86400.0
+                elapsed_days = max(0.0, (now - float(row["last_review_ts"] or now)) / 86400.0)
+                r = math.pow(1.0 + FSRS_FACTOR * elapsed_days / max(0.1, s), FSRS_DECAY)
+                d_init = FSRS_W[4] - math.exp(FSRS_W[5] * 2) + 1.0
+                d = d - FSRS_W[6] * (rating - 3)
+                d = FSRS_W[7] * d_init + (1.0 - FSRS_W[7]) * d
+                d = min(10.0, max(1.0, d))
 
-            next_rev = (1 - rev) if bidir else 0
+                if rating == 1:
+                    lapses += 1
+                    s = (
+                        FSRS_W[11] *
+                        math.pow(d, -FSRS_W[12]) *
+                        (math.pow(s + 1.0, FSRS_W[13]) - 1.0) *
+                        math.exp(FSRS_W[14] * (1.0 - r))
+                    )
+                else:
+                    hard_penalty = FSRS_W[15] if rating == 2 else 1.0
+                    easy_bonus = FSRS_W[16] if rating == 4 else 1.0
+                    s = s * (
+                        1.0 +
+                        math.exp(FSRS_W[8]) *
+                        (11.0 - d) *
+                        math.pow(max(0.1, s), -FSRS_W[9]) *
+                        (math.exp(FSRS_W[10] * (1.0 - r)) - 1.0) *
+                        hard_penalty *
+                        easy_bonus
+                    )
+
+            s = min(365.0, max(0.1, round(s, 4)))
+            if rating == 1:
+                reps = 0
+                next_due = now + 5 * 60
+            else:
+                reps += 1
+                interval_days = (s / FSRS_FACTOR) * (math.pow(desired_retention, 1.0 / FSRS_DECAY) - 1.0)
+                next_due = now + max(300.0, interval_days * 86400.0)
+
+            if card_order == "bidirectional":
+                next_rev = 1 - rev
+            elif card_order == "back_first":
+                next_rev = 1
+            else:
+                next_rev = 0
+
             self.conn.execute(
                 """UPDATE cards
                    SET stability=?, difficulty=?, reps=?, lapses=?, due_ts=?, last_review_ts=?, reverse=?

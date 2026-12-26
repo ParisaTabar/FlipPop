@@ -1,19 +1,28 @@
+; FlipPop Installer Script (Inno Setup 7.1.1 - 100% ASCII)
+
+#define MyAppName "FlipPop"
+#define MyAppVersion "1.3.0"
+#define MyAppPublisher "Parisa Tabar"
+#define MyAppURL "https://github.com/ParisaTabar/FlipPop"
+#define MyAppExeName "FlipPop.exe"
+
 [Setup]
 AppId={{8D6B4F7A-9C2E-4E15-9A3B-52F1C8E09B41}
-AppName=FlipPop
-AppVersion=1.1.0
-AppVerName=FlipPop 1.1.0
-AppPublisher=Parisa Tabar
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
+AppPublisher={#MyAppPublisher}
 AppPublisherURL=https://github.com/ParisaTabar
-AppSupportURL=https://github.com/ParisaTabar/FlipPop
-AppUpdatesURL=https://github.com/ParisaTabar/FlipPop/releases
-DefaultDirName={autopf}\FlipPop
-DefaultGroupName=FlipPop
+AppSupportURL={#MyAppURL}
+AppUpdatesURL={#MyAppURL}/releases
+AppMutex=Global\FlipPop_SingleInstance_Mutex_v1
+DefaultDirName={autopf}\{#MyAppName}
+DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 DisableDirPage=auto
 SetupIconFile=C:\FlipPop\logo.ico
-UninstallDisplayIcon={app}\FlipPop.exe
-UninstallDisplayName=FlipPop
+UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayName={#MyAppName}
 OutputDir=C:\FlipPop\installer
 OutputBaseFilename=FlipPop_Setup
 Compression=lzma2/ultra64
@@ -25,7 +34,7 @@ WizardSmallImageFile=C:\FlipPop\setup_small.bmp
 WizardImageStretch=yes
 PrivilegesRequired=lowest
 CloseApplications=force
-CloseApplicationsFilter=FlipPop.exe
+CloseApplicationsFilter={#MyAppExeName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
@@ -36,16 +45,101 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a FlipPop shortcut on the Desktop"; GroupDescription: "Shortcuts:"
 Name: "autostart"; Description: "Start FlipPop automatically with Windows"; GroupDescription: "Startup:"
 
+[InstallDelete]
+; Clean previous bundled binaries on upgrade to avoid stale DLLs
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "C:\FlipPop\dist\FlipPop\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\FlipPop"; Filename: "{app}\FlipPop.exe"; IconFilename: "{app}\FlipPop.exe"
-Name: "{group}\Uninstall FlipPop"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\FlipPop"; Filename: "{app}\FlipPop.exe"; IconFilename: "{app}\FlipPop.exe"; Tasks: desktopicon
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
+Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "FlipPop"; ValueData: """{app}\FlipPop.exe"" --silent"; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: """{app}\{#MyAppExeName}"" --silent"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\FlipPop.exe"; Description: "Open FlipPop now"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Open FlipPop now"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{localappdata}\FlipPop\audio_cache"
+Type: files; Name: "{localappdata}\FlipPop\flippop_icon.ico"
+Type: filesandordirs; Name: "{app}"
+
+[Code]
+procedure StopAllFlipPopProcesses();
+var
+  ResultCode: Integer;
+begin
+  { Kill packaged FlipPop.exe and its child WebView2 processes }
+  Exec('taskkill.exe', '/F /IM FlipPop.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  { Also kill any lingering python.exe / pythonw.exe running FlipPop.py }
+  Exec(
+    'powershell.exe',
+    '-NoProfile -WindowStyle Hidden -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match ''FlipPop\.py'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  );
+
+  { Wait briefly so Windows releases SQLite WAL and EXE file locks }
+  Sleep(450);
+end;
+
+procedure RemoveFlipPopAutostart();
+begin
+  RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'FlipPop');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopAllFlipPopProcesses();
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  if not UninstallSilent() then
+  begin
+    if MsgBox(
+      'This will stop the FlipPop background scheduler, disable Windows autostart, and remove FlipPop from your computer.' + #13#10 + #13#10 +
+      'Do you want to continue?',
+      mbConfirmation,
+      MB_YESNO
+    ) <> IDYES then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+
+  RemoveFlipPopAutostart();
+  StopAllFlipPopProcesses();
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: String;
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    RemoveFlipPopAutostart();
+    DataDir := ExpandConstant('{localappdata}\FlipPop');
+    if DirExists(DataDir) then
+    begin
+      if UninstallSilent() or (MsgBox(
+        'Do you also want to delete all saved flashcards, decks, and settings in:' + #13#10 + DataDir,
+        mbConfirmation,
+        MB_YESNO
+      ) = IDYES) then
+      begin
+        DelTree(DataDir, True, True, True);
+      end;
+    end;
+  end;
+end;

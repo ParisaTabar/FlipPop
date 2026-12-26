@@ -1,90 +1,286 @@
 import asyncio
 import base64
 import hashlib
+import html
 import json
+import os
 import re
+import socket
 import subprocess
 import threading
+import time
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
+from functools import lru_cache
 
-from config import AUDIO_CACHE, NEURAL_VOICES
+from config import (
+    AUDIO_CACHE,
+    LANGUAGES,
+    MAX_AUDIO_CACHE_MB,
+    VOICE_CACHE_VERSION,
+    get_voice_profile,
+    normalize_lang_code,
+)
 
 try:
     import edge_tts
 except ImportError:
     edge_tts = None
 
+_ONLINE_CACHE = {"ts": 0.0, "val": True}
+_CACHE_LOCK = threading.Lock()
+_MEM_AUDIO_LOCK = threading.Lock()
+_MEM_AUDIO_CACHE = OrderedDict()  # In-memory LRU for 0ms repeat playback
+_MEM_AUDIO_MAX = 48
+_SAPI_LOCK = threading.Lock()
+_SAPI_PROC = None
+
+
+def is_online(ttl: float = 15.0, timeout: float = 1.2) -> bool:
+    """Fast cached connectivity check so offline mode switches to SAPI5 instantly."""
+    now = time.time()
+    if now - _ONLINE_CACHE["ts"] < ttl:
+        return _ONLINE_CACHE["val"]
+    try:
+        with socket.create_connection(("1.1.1.1", 53), timeout=timeout):
+            _ONLINE_CACHE["val"] = True
+    except OSError:
+        _ONLINE_CACHE["val"] = False
+    _ONLINE_CACHE["ts"] = now
+    return _ONLINE_CACHE["val"]
+
+
+def _mark_offline_briefly():
+    """Avoids repeated 8s network timeouts if internet just dropped."""
+    _ONLINE_CACHE["val"] = False
+    _ONLINE_CACHE["ts"] = time.time()
+
 
 def clean_for_speech(text: str) -> str:
     return re.sub(r"\([^)]*\)", "", text or "").strip()
 
 
-def speak_sapi_fallback(text: str, lang: str):
-    clean = clean_for_speech(text)
+def prepare_sentence_prosody(text: str) -> str:
+    """Normalizes punctuation spacing so neural & SAPI voices pause naturally in sentences."""
+    t = clean_for_speech(text)
+    if not t:
+        return ""
+    t = re.sub(r"\s*([,;،؛:])\s*", r"\1 ", t)
+    t = re.sub(r"\s*([—–])\s*", ", ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if len(t.split()) >= 3 and t[-1] not in ".!?؟":
+        t += "."
+    return t
+
+
+def _build_sapi_ssml_body(text: str) -> str:
+    """Escapes text and inserts subtle natural pauses on clause punctuation for offline SAPI5."""
+    escaped = html.escape(text).replace("'", "''")
+    escaped = re.sub(r"([,;،؛:])\s+", r"\1<break time=''180ms''/> ", escaped)
+    escaped = re.sub(r"([.!?؟])\s+", r"\1<break time=''320ms''/> ", escaped)
+    return escaped
+
+
+def _mem_cache_get(key: str):
+    with _MEM_AUDIO_LOCK:
+        val = _MEM_AUDIO_CACHE.get(key)
+        if val is not None:
+            _MEM_AUDIO_CACHE.move_to_end(key)
+        return val
+
+
+def _mem_cache_put(key: str, data_url: str):
+    with _MEM_AUDIO_LOCK:
+        _MEM_AUDIO_CACHE[key] = data_url
+        _MEM_AUDIO_CACHE.move_to_end(key)
+        while len(_MEM_AUDIO_CACHE) > _MEM_AUDIO_MAX:
+            _MEM_AUDIO_CACHE.popitem(last=False)
+
+
+def _enforce_audio_cache_limit():
+    """LRU eviction & stale .tmp cleanup in background so audio_cache stays lean."""
+    with _CACHE_LOCK:
+        try:
+            for tmp in AUDIO_CACHE.glob("*.tmp"):
+                try:
+                    if time.time() - tmp.stat().st_mtime > 60:
+                        tmp.unlink()
+                except OSError:
+                    pass
+
+            limit_bytes = MAX_AUDIO_CACHE_MB * 1024 * 1024
+            files = []
+            total = 0
+            for p in AUDIO_CACHE.glob("*.mp3"):
+                if p.is_file():
+                    st = p.stat()
+                    total += st.st_size
+                    files.append((st.st_atime, st.st_size, p))
+            if total <= limit_bytes:
+                return
+            files.sort(key=lambda x: x[0])
+            target = int(limit_bytes * 0.8)
+            for _, sz, p in files:
+                try:
+                    p.unlink()
+                    total -= sz
+                    if total <= target:
+                        break
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+
+def _stop_active_sapi():
+    global _SAPI_PROC
+    with _SAPI_LOCK:
+        if _SAPI_PROC is not None and _SAPI_PROC.poll() is None:
+            try:
+                _SAPI_PROC.terminate()
+            except Exception:
+                pass
+        _SAPI_PROC = None
+
+
+def speak_sapi_fallback(text: str, lang: str, persona: str = "female"):
+    """100% Offline Windows SAPI5 fallback with smooth SSML prosody and no overlapping speech."""
+    clean = prepare_sentence_prosody(text)
     if not clean:
         return
-    safe = clean.replace("'", "''")
+    prof = get_voice_profile(lang, persona)
+    sapi_lang = prof["sapi"]
+    gender = "Female" if prof["gender"] == "female" else "Male"
+
+    body = _build_sapi_ssml_body(clean)
+    ssml = (
+        f"<speak version=''1.0'' xmlns=''http://www.w3.org/2001/10/synthesis'' xml:lang=''{sapi_lang}''>"
+        f"<prosody pitch=''{prof['sapi_pitch']}''>{body}</prosody></speak>"
+    )
     ps = (
         "Add-Type -AssemblyName System.Speech; "
         "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-        f"$v = $s.GetInstalledVoices() | Where-Object {{ $_.VoiceInfo.Culture.Name -like '{lang}*' }} | Select-Object -First 1; "
+        f"$v = $s.GetInstalledVoices() | Where-Object {{ $_.VoiceInfo.Culture.Name -like '{sapi_lang}*' -and $_.VoiceInfo.Gender -eq '{gender}' }} | Select-Object -First 1; "
+        f"if (-not $v) {{ $v = $s.GetInstalledVoices() | Where-Object {{ $_.VoiceInfo.Culture.Name -like '{sapi_lang}*' }} | Select-Object -First 1 }}; "
         "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
-        "$s.Rate = -1; "
-        f"$s.Speak('{safe}');"
+        f"$s.Rate = {prof['sapi_rate']}; "
+        f"$s.SpeakSsml('{ssml}');"
     )
-    threading.Thread(
-        target=lambda: subprocess.run(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            timeout=15,
-        ),
-        daemon=True,
-    ).start()
+
+    def _run():
+        global _SAPI_PROC
+        _stop_active_sapi()
+        try:
+            proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            with _SAPI_LOCK:
+                _SAPI_PROC = proc
+            proc.wait(timeout=15)
+        except Exception:
+            _stop_active_sapi()
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
-def get_audio_data_url(text: str, lang: str = "en") -> dict:
-    clean = clean_for_speech(text)
+def _synthesize_edge_atomic(clean: str, voice: str, rate: str, pitch: str, mp3_path) -> bool:
+    """Synthesizes neural TTS to a temp file and atomically moves into place."""
+    if edge_tts is None:
+        return False
+    tmp_path = mp3_path.with_suffix(f".{threading.get_ident()}.tmp")
+    loop = None
+    try:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        comm = edge_tts.Communicate(clean, voice, rate=rate, pitch=pitch)
+        loop.run_until_complete(asyncio.wait_for(comm.save(str(tmp_path)), timeout=7.5))
+        if tmp_path.exists() and tmp_path.stat().st_size > 200:
+            os.replace(tmp_path, mp3_path)
+            return True
+    except (OSError, asyncio.TimeoutError):
+        _mark_offline_briefly()
+    except Exception:
+        pass
+    finally:
+        if loop is not None:
+            try:
+                loop.close()
+            except Exception:
+                pass
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return False
+
+
+def get_audio_data_url(text: str, lang: str = "en", persona: str = "female") -> dict:
+    clean = prepare_sentence_prosody(text)
     if not clean:
         return {"ok": False}
 
-    lang = lang if lang in NEURAL_VOICES else "en"
-    key = hashlib.sha1(f"{lang}|{clean.lower()}".encode("utf-8")).hexdigest()[:16]
+    prof = get_voice_profile(lang, persona)
+    canon_lang = prof["lang"]
+    voice = prof["voice"]
+
+    key_raw = f"{VOICE_CACHE_VERSION}|{canon_lang}|{prof['persona']}|{voice}|{prof['rate']}|{prof['pitch']}|{clean.lower()}"
+    key = hashlib.sha1(key_raw.encode("utf-8")).hexdigest()[:18]
+
+    # 1. Instant RAM cache hit
+    cached_url = _mem_cache_get(key)
+    if cached_url:
+        return {"ok": True, "mode": "audio", "data_url": cached_url, "lang": canon_lang}
+
     mp3_path = AUDIO_CACHE / f"{key}.mp3"
 
-    if not mp3_path.exists() and edge_tts is not None:
-        voice = NEURAL_VOICES[lang]
-        try:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            comm = edge_tts.Communicate(clean, voice)
-            loop.run_until_complete(comm.save(str(mp3_path)))
-            loop.close()
-        except Exception:
-            if mp3_path.exists():
-                try:
-                    mp3_path.unlink()
-                except Exception:
-                    pass
+    # 2. Disk cache miss -> online neural synthesis
+    if not mp3_path.exists() and edge_tts is not None and is_online():
+        ok = _synthesize_edge_atomic(clean, voice, prof["rate"], prof["pitch"], mp3_path)
+        if not ok and is_online():
+            fallback_voice = LANGUAGES[canon_lang].get(prof["gender"], LANGUAGES[canon_lang]["female"])
+            if fallback_voice != voice:
+                ok = _synthesize_edge_atomic(clean, fallback_voice, prof["rate"], prof["pitch"], mp3_path)
+        if ok:
+            threading.Thread(target=_enforce_audio_cache_limit, daemon=True).start()
 
+    # 3. Serve from disk cache + promote to RAM cache
     if mp3_path.exists() and mp3_path.stat().st_size > 200:
+        try:
+            os.utime(mp3_path, None)
+        except OSError:
+            pass
         b64 = base64.b64encode(mp3_path.read_bytes()).decode("ascii")
-        return {"ok": True, "mode": "audio", "data_url": f"data:audio/mpeg;base64,{b64}"}
+        data_url = f"data:audio/mpeg;base64,{b64}"
+        _mem_cache_put(key, data_url)
+        return {"ok": True, "mode": "audio", "data_url": data_url, "lang": canon_lang}
 
-    speak_sapi_fallback(clean, lang)
-    return {"ok": True, "mode": "sapi"}
+    # 4. Offline Windows SAPI5 fallback
+    speak_sapi_fallback(clean, canon_lang, prof["persona"])
+    return {"ok": True, "mode": "sapi", "lang": canon_lang}
 
 
-def translate_text(text: str, sl: str = "en", tl: str = "fa"):
-    clean = clean_for_speech(text)
-    if not clean or sl == tl:
-        return clean
+@lru_cache(maxsize=512)
+def _translate_cached(clean: str, sl: str, tl: str):
+    if not is_online():
+        return None
     try:
         q = urllib.parse.quote(clean)
         url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={sl}&tl={tl}&dt=t&q={q}"
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=4.5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return "".join(seg[0] for seg in data[0] if seg and seg[0])
     except Exception:
         return None
+
+
+def translate_text(text: str, sl: str = "en", tl: str = "fa"):
+    clean = clean_for_speech(text)
+    sl_c = normalize_lang_code(sl, "en")
+    tl_c = normalize_lang_code(tl, "fa")
+    if not clean or sl_c == tl_c:
+        return clean
+    return _translate_cached(clean, sl_c, tl_c)

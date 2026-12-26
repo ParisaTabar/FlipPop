@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from functools import lru_cache
 from pathlib import Path
 
 try:
@@ -20,10 +21,20 @@ except ImportError:
     Image = None
 
 APP_NAME = "FlipPop"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.3.2"
 APP_AUTHOR = "Parisa Tabar"
-APP_GITHUB = "https://github.com/ParisaTabar"
+APP_GITHUB = "https://github.com/ParisaTabar/FlipPop"
+APP_PRO_URL = "https://github.com/ParisaTabar/FlipPop#flippop-pro"
 APP_USER_MODEL_ID = "ParisaTabar.FlipPop.Desktop.1"
+APP_MUTEX = "Global\\FlipPop_SingleInstance_Mutex_v1"
+IPC_PORT = 47831
+MAX_AUDIO_CACHE_MB = 80
+VOICE_CACHE_VERSION = "v3"
+
+THEME_BG_HEX = {
+    "light": "#FAF8FF",
+    "dark": "#141026",
+}
 
 APP_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME
 AUDIO_CACHE = APP_DIR / "audio_cache"
@@ -31,13 +42,136 @@ APP_DIR.mkdir(parents=True, exist_ok=True)
 AUDIO_CACHE.mkdir(parents=True, exist_ok=True)
 DB_PATH = APP_DIR / "flippop.db"
 
-NEURAL_VOICES = {
-    "en": "en-US-AriaNeural",
-    "de": "de-DE-KatjaNeural",
-    "fa": "fa-IR-DilaraNeural",
+IGNORED_DIRS = {"build", "dist", "installer", "__pycache__", ".git", "venv", ".venv", "node_modules"}
+
+LANGUAGES = {
+    "en": {"name": "English", "native": "English", "rtl": False, "script": "latin", "female": "en-US-AriaNeural", "male": "en-US-GuyNeural", "mature_f": "en-GB-LibbyNeural", "mature_m": "en-GB-RyanNeural", "child": "en-US-AnaNeural", "sapi": "en"},
+    "de": {"name": "German", "native": "Deutsch", "rtl": False, "script": "latin", "female": "de-DE-KatjaNeural", "male": "de-DE-ConradNeural", "mature_f": "de-AT-IngridNeural", "mature_m": "de-CH-JanNeural", "child": "de-DE-GiselaNeural", "sapi": "de"},
+    "fa": {"name": "Persian", "native": "فارسی", "rtl": True, "script": "arabic", "female": "fa-IR-DilaraNeural", "male": "fa-IR-FaridNeural", "sapi": "fa"},
+    "fr": {"name": "French", "native": "Français", "rtl": False, "script": "latin", "female": "fr-FR-DeniseNeural", "male": "fr-FR-HenriNeural", "mature_f": "fr-CA-SylvieNeural", "mature_m": "fr-CH-FabriceNeural", "child": "fr-FR-EloiseNeural", "sapi": "fr"},
+    "es": {"name": "Spanish", "native": "Español", "rtl": False, "script": "latin", "female": "es-ES-ElviraNeural", "male": "es-ES-AlvaroNeural", "mature_f": "es-MX-DaliaNeural", "mature_m": "es-AR-TomasNeural", "sapi": "es"},
+    "it": {"name": "Italian", "native": "Italiano", "rtl": False, "script": "latin", "female": "it-IT-ElsaNeural", "male": "it-IT-DiegoNeural", "mature_f": "it-IT-IsabellaNeural", "sapi": "it"},
+    "tr": {"name": "Turkish", "native": "Türkçe", "rtl": False, "script": "latin", "female": "tr-TR-EmelNeural", "male": "tr-TR-AhmetNeural", "sapi": "tr"},
+    "ar": {"name": "Arabic", "native": "العربية", "rtl": True, "script": "arabic", "female": "ar-SA-ZariyahNeural", "male": "ar-SA-HamedNeural", "mature_f": "ar-EG-SalmaNeural", "mature_m": "ar-EG-ShakirNeural", "sapi": "ar"},
+    "ru": {"name": "Russian", "native": "Русский", "rtl": False, "script": "cyrillic", "female": "ru-RU-SvetlanaNeural", "male": "ru-RU-DmitryNeural", "sapi": "ru"},
+    "zh-CN": {"name": "Chinese", "native": "中文", "rtl": False, "script": "cjk", "female": "zh-CN-XiaoxiaoNeural", "male": "zh-CN-YunxiNeural", "mature_f": "zh-CN-XiaoyiNeural", "mature_m": "zh-CN-YunjianNeural", "child": "zh-CN-XiaoshuangNeural", "sapi": "zh"},
+    "ja": {"name": "Japanese", "native": "日本語", "rtl": False, "script": "japanese", "female": "ja-JP-NanamiNeural", "male": "ja-JP-KeitaNeural", "sapi": "ja"},
+    "ko": {"name": "Korean", "native": "한국어", "rtl": False, "script": "hangul", "female": "ko-KR-SunHiNeural", "male": "ko-KR-InJoonNeural", "sapi": "ko"},
+    "pt": {"name": "Portuguese", "native": "Português", "rtl": False, "script": "latin", "female": "pt-BR-FranciscaNeural", "male": "pt-BR-AntonioNeural", "sapi": "pt"},
+    "nl": {"name": "Dutch", "native": "Nederlands", "rtl": False, "script": "latin", "female": "nl-NL-ColetteNeural", "male": "nl-NL-MaartenNeural", "sapi": "nl"},
+    "sv": {"name": "Swedish", "native": "Svenska", "rtl": False, "script": "latin", "female": "sv-SE-SofieNeural", "male": "sv-SE-MattiasNeural", "sapi": "sv"},
+    "pl": {"name": "Polish", "native": "Polski", "rtl": False, "script": "latin", "female": "pl-PL-ZofiaNeural", "male": "pl-PL-MarekNeural", "sapi": "pl"},
+    "hi": {"name": "Hindi", "native": "हिन्दी", "rtl": False, "script": "devanagari", "female": "hi-IN-SwaraNeural", "male": "hi-IN-MadhurNeural", "sapi": "hi"},
+    "ur": {"name": "Urdu", "native": "اردو", "rtl": True, "script": "arabic", "female": "ur-PK-UzmaNeural", "male": "ur-PK-AsadNeural", "sapi": "ur"},
+    "el": {"name": "Greek", "native": "Ελληνικά", "rtl": False, "script": "greek", "female": "el-GR-AthinaNeural", "male": "el-GR-NestorasNeural", "sapi": "el"},
+    "he": {"name": "Hebrew", "native": "עברית", "rtl": True, "script": "hebrew", "female": "he-IL-HilaNeural", "male": "he-IL-AvriNeural", "sapi": "he"},
 }
 
-IGNORED_DIRS = {"build", "dist", "installer", "__pycache__", ".git", "venv", ".venv", "node_modules"}
+VOICE_PERSONAS = {
+    "female":    {"gender": "female", "voice_key": "female",   "rate": "+0%",  "pitch": "+0Hz", "sapi_rate": 0,  "sapi_pitch": "medium"},
+    "male":      {"gender": "male",   "voice_key": "male",     "rate": "+0%",  "pitch": "+0Hz", "sapi_rate": 0,  "sapi_pitch": "medium"},
+    "child":     {"gender": "female", "voice_key": "child",    "rate": "+4%",  "pitch": "+4Hz", "sapi_rate": 1,  "sapi_pitch": "high"},
+    "old_woman": {"gender": "female", "voice_key": "mature_f", "rate": "-9%",  "pitch": "-2Hz", "sapi_rate": -1, "sapi_pitch": "low"},
+    "old_man":   {"gender": "male",   "voice_key": "mature_m", "rate": "-10%", "pitch": "-4Hz", "sapi_rate": -2, "sapi_pitch": "low"},
+}
+
+I18N = {
+    "en": {"dir": "ltr", "meaning": "Meaning"},
+    "de": {"dir": "ltr", "meaning": "Bedeutung"},
+    "fa": {"dir": "rtl", "meaning": "معنی"},
+}
+
+
+def normalize_lang_code(lang_code: str, fallback: str = "en") -> str:
+    if not lang_code:
+        return fallback
+    if lang_code in LANGUAGES:
+        return lang_code
+    low = lang_code.strip().lower()
+    for k in LANGUAGES:
+        if k.lower() == low:
+            return k
+    return fallback
+
+
+def detect_script_family(text: str) -> str:
+    """Offline script detector to catch language/accent mismatches (e.g. German word tagged as Persian)."""
+    if not text:
+        return "unknown"
+    counts = {
+        "latin": 0,
+        "arabic": 0,
+        "cyrillic": 0,
+        "cjk": 0,
+        "kana": 0,
+        "hangul": 0,
+        "devanagari": 0,
+        "greek": 0,
+        "hebrew": 0,
+    }
+    for ch in text:
+        cp = ord(ch)
+        if (0x0041 <= cp <= 0x005A) or (0x0061 <= cp <= 0x007A) or (0x00C0 <= cp <= 0x024F) or (0x1E00 <= cp <= 0x1EFF):
+            counts["latin"] += 1
+        elif (0x0600 <= cp <= 0x06FF) or (0x0750 <= cp <= 0x077F) or (0xFB50 <= cp <= 0xFDFF) or (0xFE70 <= cp <= 0xFEFF):
+            counts["arabic"] += 1
+        elif 0x0400 <= cp <= 0x04FF:
+            counts["cyrillic"] += 1
+        elif 0x3040 <= cp <= 0x30FF:
+            counts["kana"] += 1
+        elif 0x4E00 <= cp <= 0x9FFF:
+            counts["cjk"] += 1
+        elif (0xAC00 <= cp <= 0xD7AF) or (0x1100 <= cp <= 0x11FF):
+            counts["hangul"] += 1
+        elif 0x0900 <= cp <= 0x097F:
+            counts["devanagari"] += 1
+        elif 0x0370 <= cp <= 0x03FF:
+            counts["greek"] += 1
+        elif 0x0590 <= cp <= 0x05FF:
+            counts["hebrew"] += 1
+
+    total = sum(counts.values())
+    if total < 2:
+        return "unknown"
+    if counts["kana"] > 0 and (counts["kana"] + counts["cjk"]) / total >= 0.5:
+        return "japanese"
+    best_script, best_cnt = max(counts.items(), key=lambda kv: kv[1])
+    if best_cnt / total < 0.6:
+        return "unknown"
+    return best_script
+
+
+def is_text_lang_compatible(text: str, lang_code: str) -> bool:
+    """Returns False when the actual text script clearly conflicts with declared lang_code."""
+    detected = detect_script_family(text)
+    if detected == "unknown":
+        return True
+    canon = normalize_lang_code(lang_code, "en")
+    expected = LANGUAGES[canon].get("script", "latin")
+    if expected == "japanese" and detected in ("japanese", "cjk"):
+        return True
+    if expected == "cjk" and detected in ("cjk", "japanese"):
+        return True
+    return detected == expected
+
+
+def get_voice_profile(lang_code: str, persona: str = "female") -> dict:
+    canon_lang = normalize_lang_code(lang_code, "en")
+    lang_info = LANGUAGES[canon_lang]
+    p_key = persona if persona in VOICE_PERSONAS else "female"
+    p_cfg = VOICE_PERSONAS[p_key]
+    voice = lang_info.get(p_cfg["voice_key"]) or lang_info.get(p_cfg["gender"]) or lang_info["female"]
+    return {
+        "lang": canon_lang,
+        "persona": p_key,
+        "voice": voice,
+        "gender": p_cfg["gender"],
+        "rate": p_cfg["rate"],
+        "pitch": p_cfg["pitch"],
+        "sapi": lang_info["sapi"],
+        "sapi_rate": p_cfg["sapi_rate"],
+        "sapi_pitch": p_cfg["sapi_pitch"],
+    }
 
 
 def resource_path(filename: str) -> Path:
@@ -47,15 +181,280 @@ def resource_path(filename: str) -> Path:
 
 
 def set_app_user_model_id():
-    """Separates FlipPop from python.exe in the Windows taskbar so its own icon appears."""
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
     except Exception:
         pass
 
 
+def enable_dpi_awareness():
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+
+def get_dpi_scale(hwnd: int = 0) -> float:
+    try:
+        user32 = ctypes.windll.user32
+        if hwnd and hasattr(user32, "GetDpiForWindow"):
+            user32.GetDpiForWindow.argtypes = [ctypes.wintypes.HWND]
+            user32.GetDpiForWindow.restype = ctypes.wintypes.UINT
+            dpi = user32.GetDpiForWindow(hwnd)
+            if dpi:
+                return max(1.0, dpi / 96.0)
+        dpi = user32.GetDpiForSystem()
+        return max(1.0, dpi / 96.0)
+    except Exception:
+        return 1.0
+
+
+def get_work_area_physical():
+    user32 = ctypes.windll.user32
+    user32.SystemParametersInfoW.argtypes = [
+        ctypes.wintypes.UINT,
+        ctypes.wintypes.UINT,
+        ctypes.c_void_p,
+        ctypes.wintypes.UINT,
+    ]
+    user32.SystemParametersInfoW.restype = ctypes.wintypes.BOOL
+    rect = ctypes.wintypes.RECT()
+    user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
+    return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+
+
+def get_virtual_screen_physical():
+    """Returns (left, top, right, bottom) across all connected monitors in physical pixels."""
+    user32 = ctypes.windll.user32
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    vx = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+    vy = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+    vw = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
+    vh = user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
+    if vw <= 0 or vh <= 0:
+        return get_work_area_physical()
+    return int(vx), int(vy), int(vx + vw), int(vy + vh)
+
+
+def get_work_area_logical():
+    left, top, right, bottom = get_work_area_physical()
+    scale = get_dpi_scale()
+    return (
+        int(left / scale),
+        int(top / scale),
+        int(right / scale),
+        int(bottom / scale),
+    )
+
+
+def get_optimal_dashboard_geometry(preferred_w: int = 620, preferred_h: int = 730):
+    left, top, right, bottom = get_work_area_logical()
+    avail_w = max(520, right - left - 28)
+    avail_h = max(620, bottom - top - 28)
+    w = min(preferred_w, avail_w)
+    h = min(preferred_h, avail_h)
+    x = left + max(12, (avail_w - w) // 2)
+    y = top + max(12, (avail_h - h) // 2)
+    return int(w), int(h), int(x), int(y)
+
+
+def clamp_window_position(x: int, y: int, win_w: int, win_h: int, margin: int = 16):
+    try:
+        left, top, right, bottom = get_work_area_logical()
+        max_x = max(left + margin, right - win_w - margin)
+        max_y = max(top + margin, bottom - win_h - margin)
+        cx = min(max(int(x), left + margin), max_x)
+        cy = min(max(int(y), top + margin), max_y)
+        return cx, cy
+    except Exception:
+        return max(20, int(x)), max(20, int(y))
+
+
+def get_popup_position(win_w: int, win_h: int):
+    try:
+        left, top, right, bottom = get_work_area_physical()
+        scale = get_dpi_scale()
+        w_phys = int(win_w * scale)
+        h_phys = int(win_h * scale)
+        margin = int(18 * scale)
+        x = max(left + margin, right - w_phys - margin)
+        y = max(top + margin, bottom - h_phys - margin)
+        return int(x), int(y)
+    except Exception:
+        return 800, 420
+
+
+def find_hwnd_by_title(window_title: str, retries: int = 15, delay: float = 0.06) -> int:
+    try:
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = [ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPCWSTR]
+        user32.FindWindowW.restype = ctypes.wintypes.HWND
+        for _ in range(retries):
+            hwnd = user32.FindWindowW(None, window_title)
+            if hwnd:
+                return int(hwnd)
+            time.sleep(delay)
+    except Exception:
+        pass
+    return 0
+
+
+def get_cursor_pos_physical():
+    user32 = ctypes.windll.user32
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(ctypes.wintypes.POINT)]
+    user32.GetCursorPos.restype = ctypes.wintypes.BOOL
+    pt = ctypes.wintypes.POINT()
+    if user32.GetCursorPos(ctypes.byref(pt)):
+        return int(pt.x), int(pt.y)
+    return 0, 0
+
+
+def is_primary_mouse_button_down() -> bool:
+    user32 = ctypes.windll.user32
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = ctypes.c_short
+    vk = 0x02 if user32.GetSystemMetrics(23) else 0x01  # SM_SWAPBUTTON
+    return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+def get_hwnd_rect(hwnd: int):
+    if not hwnd:
+        return None
+    user32 = ctypes.windll.user32
+    user32.GetWindowRect.argtypes = [ctypes.wintypes.HWND, ctypes.POINTER(ctypes.wintypes.RECT)]
+    user32.GetWindowRect.restype = ctypes.wintypes.BOOL
+    rect = ctypes.wintypes.RECT()
+    if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return int(rect.left), int(rect.top), max(1, int(rect.right - rect.left)), max(1, int(rect.bottom - rect.top))
+    return None
+
+
+def move_hwnd_clamped(hwnd: int, x: int, y: int, show: bool = False):
+    """Moves hwnd cleanly inside virtual desktop bounds using 64-bit safe SetWindowPos."""
+    if not hwnd:
+        return None
+    try:
+        info = get_hwnd_rect(hwnd)
+        if not info:
+            return None
+        _, _, w, h = info
+        vleft, vtop, vright, vbottom = get_virtual_screen_physical()
+        nx = min(max(int(x), vleft), max(vleft, vright - w))
+        ny = min(max(int(y), vtop), max(vtop, vbottom - h))
+
+        user32 = ctypes.windll.user32
+        user32.SetWindowPos.argtypes = [
+            ctypes.wintypes.HWND,
+            ctypes.wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = ctypes.wintypes.BOOL
+
+        HWND_TOPMOST = ctypes.wintypes.HWND(-1)
+        flags = 0x0001 | 0x0010  # SWP_NOSIZE | SWP_NOACTIVATE
+        if show:
+            flags |= 0x0040  # SWP_SHOWWINDOW
+        user32.SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, 0, 0, flags)
+        return nx, ny
+    except Exception:
+        return None
+
+
+def is_pos_on_desktop(x: int, y: int, w: int = 300, h: int = 200) -> bool:
+    vleft, vtop, vright, vbottom = get_virtual_screen_physical()
+    return (vleft <= x <= vright - 80) and (vtop <= y <= vbottom - 80)
+
+
+def style_popup_window_win32(hwnd: int, corner_radius_logical: int = 16):
+    if not hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        dwmapi = ctypes.windll.dwmapi
+        gdi32 = ctypes.windll.gdi32
+
+        user32.GetWindowLongW.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowLongW.argtypes = [ctypes.wintypes.HWND, ctypes.c_int, ctypes.c_long]
+        user32.SetWindowLongW.restype = ctypes.c_long
+        user32.GetWindowRect.argtypes = [ctypes.wintypes.HWND, ctypes.POINTER(ctypes.wintypes.RECT)]
+        user32.GetWindowRect.restype = ctypes.wintypes.BOOL
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            ctypes.wintypes.HWND,
+            ctypes.wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.wintypes.DWORD,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+        GWL_EXSTYLE = -20
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_APPWINDOW = 0x00040000
+
+        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        ex_style = (ex_style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style)
+
+        val_one = ctypes.c_int(1)
+        dwmapi.DwmSetWindowAttribute(hwnd, 3, ctypes.byref(val_one), ctypes.sizeof(val_one))
+
+        val_round = ctypes.c_int(2)
+        res = dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(val_round), ctypes.sizeof(val_round))
+
+        if res != 0:
+            rect = ctypes.wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                w = rect.right - rect.left
+                h = rect.bottom - rect.top
+                if w > 120 and h > 120:
+                    gdi32.CreateRoundRectRgn.argtypes = [
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    ]
+                    gdi32.CreateRoundRectRgn.restype = ctypes.wintypes.HRGN
+                    user32.SetWindowRgn.argtypes = [
+                        ctypes.wintypes.HWND, ctypes.wintypes.HRGN, ctypes.wintypes.BOOL,
+                    ]
+                    user32.SetWindowRgn.restype = ctypes.c_int
+                    r = int(corner_radius_logical * get_dpi_scale(hwnd))
+                    rgn = gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2)
+                    if rgn:
+                        user32.SetWindowRgn(hwnd, rgn, True)
+    except Exception:
+        pass
+
+
+def position_hwnd_safely(hwnd: int, margin_logical: int = 18) -> bool:
+    if not hwnd:
+        return False
+    try:
+        info = get_hwnd_rect(hwnd)
+        if not info:
+            return False
+        _, _, w, h = info
+        left, top, right, bottom = get_work_area_physical()
+        margin = int(margin_logical * get_dpi_scale(hwnd))
+        x = max(left + margin, right - w - margin)
+        y = max(top + margin, bottom - h - margin)
+        return move_hwnd_clamped(hwnd, x, y, show=True) is not None
+    except Exception:
+        return False
+
+
 def _strip_outer_white_bg(img):
-    """Flood-fills near-white background connected to image borders to transparency."""
     rgba = img.convert("RGBA")
     rgba.thumbnail((256, 256))
     w, h = rgba.size
@@ -64,7 +463,6 @@ def _strip_outer_white_bg(img):
     def is_bg(r, g, b, a):
         return a > 0 and r >= 236 and g >= 236 and b >= 236
 
-    # Only run if corners look like solid white background
     corners = [px[0, 0], px[w - 1, 0], px[0, h - 1], px[w - 1, h - 1]]
     if sum(1 for c in corners if is_bg(*c)) < 3:
         return rgba
@@ -98,6 +496,7 @@ def _strip_outer_white_bg(img):
     return rgba
 
 
+@lru_cache(maxsize=1)
 def build_logo_data_url() -> str:
     p = resource_path("logo.png")
     if not p.exists():
@@ -117,7 +516,6 @@ def build_logo_data_url() -> str:
 
 
 def ensure_clean_ico() -> Path:
-    """Returns a valid transparent .ico path for taskbar & titlebar."""
     ico = resource_path("logo.ico")
     png = resource_path("logo.png")
     cached_ico = APP_DIR / "flippop_icon.ico"
@@ -138,13 +536,10 @@ def ensure_clean_ico() -> Path:
 
 
 def apply_window_icon(window_title: str, ico_path: Path):
-    """Applies logo.ico to both the titlebar and Windows taskbar button via Win32 API."""
     if not ico_path or not ico_path.exists():
         return
     try:
         user32 = ctypes.windll.user32
-        user32.FindWindowW.argtypes = [ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPCWSTR]
-        user32.FindWindowW.restype = ctypes.wintypes.HWND
         user32.LoadImageW.argtypes = [
             ctypes.wintypes.HINSTANCE,
             ctypes.wintypes.LPCWSTR,
@@ -162,24 +557,16 @@ def apply_window_icon(window_title: str, ico_path: Path):
         ]
         user32.SendMessageW.restype = ctypes.c_ssize_t
 
-        hwnd = 0
-        for _ in range(20):
-            hwnd = user32.FindWindowW(None, window_title)
-            if hwnd:
-                break
-            time.sleep(0.15)
+        hwnd = find_hwnd_by_title(window_title, retries=25, delay=0.12)
         if not hwnd:
             return
 
-        IMAGE_ICON = 1
-        LR_LOADFROMFILE = 0x0010
-        WM_SETICON = 0x0080
-        h_big = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 64, 64, LR_LOADFROMFILE)
-        h_small = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+        h_big = user32.LoadImageW(None, str(ico_path), 1, 64, 64, 0x0010)
+        h_small = user32.LoadImageW(None, str(ico_path), 1, 32, 32, 0x0010)
         if h_big:
-            user32.SendMessageW(hwnd, WM_SETICON, 1, h_big)
+            user32.SendMessageW(hwnd, 0x0080, 1, h_big)
         if h_small:
-            user32.SendMessageW(hwnd, WM_SETICON, 0, h_small)
+            user32.SendMessageW(hwnd, 0x0080, 0, h_small)
     except Exception:
         pass
 
@@ -200,17 +587,6 @@ def get_idle_seconds() -> float:
     return 0.0
 
 
-def get_popup_position(win_w: int, win_h: int):
-    try:
-        rect = ctypes.wintypes.RECT()
-        ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0)
-        x = max(20, rect.right - win_w - 18)
-        y = max(20, rect.bottom - win_h - 14)
-        return int(x), int(y)
-    except Exception:
-        return 900, 480
-
-
 def _font_file_to_src(p: Path) -> str:
     b64 = base64.b64encode(p.read_bytes()).decode("ascii")
     ext = p.suffix.lower().lstrip(".")
@@ -219,12 +595,8 @@ def _font_file_to_src(p: Path) -> str:
     return f"url('data:{mime};base64,{b64}') format('{fmt}')"
 
 
+@lru_cache(maxsize=1)
 def build_yekan_bakh_font_css() -> str:
-    """
-    Loads Yekan Bakh properly so bold weights render crisply:
-    - Uses font-weight: 400 for single-file fonts so Chromium synthesizes true bold for <b> / 700+.
-    - Uses dedicated Bold file when present.
-    """
     search_dirs = [
         resource_path("."),
         Path(__file__).resolve().parent,
@@ -259,46 +631,17 @@ def build_yekan_bakh_font_css() -> str:
             s -= 2
         return s
 
-    def bold_score(p: Path):
-        n = p.name.lower()
-        s = 0
-        if "bold" in n and "extra" not in n and "semi" not in n:
-            s -= 8
-        elif any(k in n for k in ("semibold", "demibold", "extrabold", "heavy", "black")):
-            s -= 5
-        else:
-            s += 8
-        if "noen" in n:
-            s -= 2
-        if p.suffix.lower() == ".woff2":
-            s -= 2
-        return s
-
     candidates.sort(key=reg_score)
     reg_file = candidates[0]
-    bold_candidates = sorted(candidates, key=bold_score)
-    top_bold = bold_candidates[0]
-    has_bold = top_bold != reg_file and any(
-        k in top_bold.name.lower() for k in ("bold", "heavy", "black")
-    )
-
     fa_range = "U+0600-06FF, U+0750-077F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF, U+200C-200D"
-    rules = []
     try:
         reg_src = _font_file_to_src(reg_file)
-        if has_bold:
-            bold_src = _font_file_to_src(top_bold)
-            rules.append(f"@font-face {{ font-family: 'YekanBakhFA'; src: {reg_src}; font-weight: 400; font-style: normal; unicode-range: {fa_range}; }}")
-            rules.append(f"@font-face {{ font-family: 'YekanBakhFA'; src: {bold_src}; font-weight: 700; font-style: normal; unicode-range: {fa_range}; }}")
-            rules.append(f"@font-face {{ font-family: 'YekanBakhFull'; src: {reg_src}; font-weight: 400; font-style: normal; }}")
-            rules.append(f"@font-face {{ font-family: 'YekanBakhFull'; src: {bold_src}; font-weight: 700; font-style: normal; }}")
-        else:
-            # Declaring weight 400 only lets WebView2 synthesize crisp bold for 700/800/<b>
-            rules.append(f"@font-face {{ font-family: 'YekanBakhFA'; src: {reg_src}; font-weight: 400; font-style: normal; unicode-range: {fa_range}; }}")
-            rules.append(f"@font-face {{ font-family: 'YekanBakhFull'; src: {reg_src}; font-weight: 400; font-style: normal; }}")
+        return (
+            f"@font-face {{ font-family: 'YekanBakhFA'; src: {reg_src}; font-weight: 400; font-style: normal; unicode-range: {fa_range}; }}\n"
+            f"@font-face {{ font-family: 'YekanBakhFull'; src: {reg_src}; font-weight: 400; font-style: normal; }}"
+        )
     except Exception:
         return ""
-    return "\n".join(rules)
 
 
 def pick_folder_powershell() -> str:

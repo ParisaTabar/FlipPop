@@ -1,4 +1,6 @@
+import ctypes
 import json
+import os
 import socket
 import sys
 import threading
@@ -10,28 +12,49 @@ import webview
 
 from config import (
     APP_AUTHOR,
+    APP_GITHUB,
+    APP_MUTEX,
     APP_NAME,
+    APP_PRO_URL,
     DB_PATH,
+    I18N,
+    IPC_PORT,
+    LANGUAGES,
+    THEME_BG_HEX,
+    VOICE_PERSONAS,
     apply_window_icon,
     build_logo_data_url,
     build_yekan_bakh_font_css,
+    detect_script_family,
+    enable_dpi_awareness,
     ensure_clean_ico,
+    find_hwnd_by_title,
+    get_cursor_pos_physical,
+    get_hwnd_rect,
     get_idle_seconds,
+    get_optimal_dashboard_geometry,
     get_popup_position,
+    is_pos_on_desktop,
+    is_primary_mouse_button_down,
+    is_text_lang_compatible,
+    move_hwnd_clamped,
+    normalize_lang_code,
     pick_folder_powershell,
+    position_hwnd_safely,
     set_app_user_model_id,
     set_windows_autostart,
+    style_popup_window_win32,
 )
 from database import VocabDB
 from services import get_audio_data_url, translate_text
 from ui_templates import DASHBOARD_HTML, POPUP_HTML
 
 IPC_HOST = "127.0.0.1"
-IPC_PORT = 47831
+POPUP_TITLE = "FlipPop Card"
+POPUP_W, POPUP_H = 424, 326
 
 
 def try_wake_existing_instance(silent: bool) -> bool:
-    """If FlipPop is already running, ask it to show its dashboard and exit this duplicate launch."""
     try:
         with socket.create_connection((IPC_HOST, IPC_PORT), timeout=0.35) as sock:
             if not silent:
@@ -46,31 +69,131 @@ class FlipPopAPI:
         self._db = db
         self._main_win = None
         self._popup_win = None
+        self._popup_hwnd = 0
         self._popup_open = False
+        self._current_card_id = None
         self._stop_event = threading.Event()
         self._ipc_sock = None
         self._history = []
         self._history_pos = -1
         self._seen_in_cycle = set()
+        self._last_sync_ts = 0.0
+        self._bidir_toggle = False
+        self._dragging = False
+        self._custom_popup_pos = self._load_saved_popup_pos()
+
+    def _load_saved_popup_pos(self):
+        try:
+            px = self._db.get_setting("popup_x", "")
+            py = self._db.get_setting("popup_y", "")
+            if px != "" and py != "":
+                x, y = int(px), int(py)
+                if is_pos_on_desktop(x, y):
+                    return (x, y)
+        except Exception:
+            pass
+        return None
+
+    def _ensure_popup_hwnd(self) -> int:
+        if not self._popup_hwnd:
+            self._popup_hwnd = find_hwnd_by_title(POPUP_TITLE, retries=10, delay=0.04)
+        return self._popup_hwnd
+
+    def start_popup_drag(self):
+        """Smooth 125Hz native Win32 drag anywhere on screen(s) without interfering with card flip."""
+        if self._dragging or not self._popup_open:
+            return False
+        hwnd = self._ensure_popup_hwnd()
+        if not hwnd:
+            return False
+        rect = get_hwnd_rect(hwnd)
+        if not rect:
+            return False
+
+        self._dragging = True
+        win_x, win_y, _, _ = rect
+        start_cx, start_cy = get_cursor_pos_physical()
+
+        def _drag_loop():
+            last_pos = (win_x, win_y)
+            try:
+                while (
+                    self._popup_open
+                    and not self._stop_event.is_set()
+                    and is_primary_mouse_button_down()
+                ):
+                    cx, cy = get_cursor_pos_physical()
+                    nx = win_x + (cx - start_cx)
+                    ny = win_y + (cy - start_cy)
+                    if (nx, ny) != last_pos:
+                        res = move_hwnd_clamped(hwnd, nx, ny, show=False)
+                        if res:
+                            last_pos = res
+                    time.sleep(0.008)
+            finally:
+                self._dragging = False
+                self._custom_popup_pos = last_pos
+                try:
+                    self._db.set_setting("popup_x", str(last_pos[0]))
+                    self._db.set_setting("popup_y", str(last_pos[1]))
+                except Exception:
+                    pass
+
+        threading.Thread(target=_drag_loop, daemon=True).start()
+        return True
+
+    def _sync_if_needed(self, force: bool = False):
+        now = time.time()
+        if force or (now - self._last_sync_ts) >= 5.0:
+            self._last_sync_ts = now
+            self._db.sync_watch_folder(force=force)
 
     def get_stats(self):
-        self._db.sync_watch_folder()
+        self._sync_if_needed()
         return self._db.stats()
 
     def get_settings(self):
         return self._db.get_all_settings()
 
-    def _push_settings_to_popup(self):
+    def check_language_mismatch(self, front_lang: str = "", back_lang: str = ""):
+        fl = normalize_lang_code(front_lang or self._db.get_setting("default_front_lang", "en"), "en")
+        bl = normalize_lang_code(back_lang or self._db.get_setting("default_back_lang", "fa"), "fa")
+        return self._db.check_language_mismatch(fl, bl)
+
+    def check_input_mismatch(self, front_text: str, back_text: str, front_lang: str, back_lang: str):
+        """Live script/language check while typing in Dashboard."""
+        fl = normalize_lang_code(front_lang, "en")
+        bl = normalize_lang_code(back_lang, "fa")
+        return {
+            "front_mismatch": bool(front_text.strip()) and not is_text_lang_compatible(front_text, fl),
+            "back_mismatch": bool(back_text.strip()) and not is_text_lang_compatible(back_text, bl),
+        }
+
+    def _push_settings_to_popup(self, reload_card: bool = False):
         if self._popup_open and self._popup_win:
+            if reload_card and self._current_card_id:
+                fresh = self._db.get_card_by_id(self._current_card_id)
+                if fresh:
+                    payload = self._build_popup_payload(fresh, advance_bidir=False)
+                    try:
+                        self._popup_win.evaluate_js(
+                            f"if(window.loadCard) window.loadCard({json.dumps(payload, ensure_ascii=False)});"
+                        )
+                    except Exception:
+                        pass
+                    return
             cfg = {
                 "ui_lang": self._db.get_setting("ui_lang", "en"),
+                "theme": self._db.get_setting("theme", "light"),
                 "read_sec": self._db.get_setting("read_sec", "3"),
                 "auto_hide": self._db.get_setting("auto_hide", "1") == "1",
+                "third_lang_enabled": self._db.get_setting("third_lang_enabled", "0") == "1",
+                "card_order": self._db.get_setting("card_order", "bidirectional"),
                 "can_prev": self._history_pos > 0,
             }
             try:
                 self._popup_win.evaluate_js(
-                    f"if(window.applyLiveSettings) window.applyLiveSettings({json.dumps(cfg)});"
+                    f"if(window.applyLiveSettings) window.applyLiveSettings({json.dumps(cfg, ensure_ascii=False)});"
                 )
             except Exception:
                 pass
@@ -81,23 +204,91 @@ class FlipPopAPI:
         self._push_settings_to_popup()
         return True
 
+    def set_theme(self, theme: str):
+        val = theme if theme in ("light", "dark") else "light"
+        self._db.set_setting("theme", val)
+        self._push_settings_to_popup()
+        return val
+
     def save_settings(self, cfg: dict):
+        prev_order = self._db.get_setting("card_order", "bidirectional")
         lang = cfg.get("ui_lang", "en")
         self._db.set_setting("ui_lang", lang if lang in ("en", "de", "fa") else "en")
+
+        theme = cfg.get("theme", self._db.get_setting("theme", "light"))
+        self._db.set_setting("theme", theme if theme in ("light", "dark") else "light")
+
         self._db.set_setting("interval_min", str(max(1, int(cfg.get("interval_min", 8)))))
         self._db.set_setting("read_sec", str(max(1, int(cfg.get("read_sec", 3)))))
-        self._db.set_setting("auto_hide", "1" if str(cfg.get("auto_hide", "1")) == "1" else "0")
-        self._db.set_setting("bidirectional", "1" if str(cfg.get("bidirectional")) == "1" else "0")
-        if cfg.get("default_front_lang") in ("en", "de", "fa"):
+
+        order = cfg.get("card_order", prev_order)
+        if order in ("front_first", "back_first", "bidirectional"):
+            self._db.set_setting("card_order", order)
+
+        persona = cfg.get("voice_persona", "female")
+        if persona in VOICE_PERSONAS:
+            self._db.set_setting("voice_persona", persona)
+
+        self._db.set_setting("auto_hide", "1" if str(cfg.get("auto_hide", "1")) in ("1", "True", "true") else "0")
+
+        if "third_lang_enabled" in cfg:
+            self._db.set_setting(
+                "third_lang_enabled",
+                "1" if str(cfg.get("third_lang_enabled")) in ("1", "True", "true") else "0",
+            )
+
+        if cfg.get("default_front_lang") in LANGUAGES:
             self._db.set_setting("default_front_lang", cfg["default_front_lang"])
-        if cfg.get("default_back_lang") in ("en", "de", "fa"):
+        if cfg.get("default_back_lang") in LANGUAGES:
             self._db.set_setting("default_back_lang", cfg["default_back_lang"])
+        if cfg.get("default_extra_lang") in LANGUAGES:
+            self._db.set_setting("default_extra_lang", cfg["default_extra_lang"])
+
         set_windows_autostart(bool(cfg.get("autostart", True)))
-        self._push_settings_to_popup()
-        return True
+
+        # Immediately reload open card when card_order changed so Word/Meaning/Bidirectional applies live!
+        order_changed = order != prev_order
+        self._push_settings_to_popup(reload_card=order_changed)
+
+        mismatched = self.check_language_mismatch()
+        return {"ok": True, "mismatch": mismatched}
+
+    def sync_active_decks_languages(self, front_lang: str, back_lang: str, deck_name: str = ""):
+        fl = normalize_lang_code(front_lang, "en")
+        bl = normalize_lang_code(back_lang, "fa")
+        self._db.set_setting("default_front_lang", fl)
+        self._db.set_setting("default_back_lang", bl)
+        updated = self._db.update_deck_languages(fl, bl, deck_name)
+        self._push_settings_to_popup(reload_card=True)
+        return {"updated": updated, "mismatch": self.check_language_mismatch(fl, bl)}
+
+    def auto_fix_voice_languages(self, deck_name: str = ""):
+        """Auto-corrects inverted front_lang/back_lang on cards whose script conflicts with stored language."""
+        res = self._db.auto_fix_deck_voice_languages(deck_name)
+        if res.get("pair"):
+            fl, bl = res["pair"]
+            self._db.set_setting("default_front_lang", fl)
+            self._db.set_setting("default_back_lang", bl)
+        self._push_settings_to_popup(reload_card=True)
+        if self._main_win:
+            try:
+                self._main_win.evaluate_js("if(window.refreshAll) refreshAll();")
+            except Exception:
+                pass
+        return {"fixed": res.get("fixed", 0), "mismatch": self.check_language_mismatch()}
+
+    def swap_active_decks_sides(self, deck_name: str = ""):
+        swapped = self._db.swap_deck_front_back(deck_name)
+        if not deck_name:
+            fl = self._db.get_setting("default_front_lang", "en")
+            bl = self._db.get_setting("default_back_lang", "fa")
+            self._db.set_setting("default_front_lang", bl)
+            self._db.set_setting("default_back_lang", fl)
+        self._push_settings_to_popup(reload_card=True)
+        return {"swapped": swapped, "mismatch": self.check_language_mismatch()}
 
     def list_decks(self):
-        self._db.sync_watch_folder()
+        self._sync_if_needed()
         return self._db.list_decks()
 
     def set_deck_enabled(self, name: str, enabled: bool):
@@ -113,7 +304,9 @@ class FlipPopAPI:
         return True
 
     def create_deck_from_text(self, deck_name: str, content: str, front_lang: str, back_lang: str):
-        return self._db.create_deck_file_from_text(deck_name, content, front_lang, back_lang)
+        fl = normalize_lang_code(front_lang, "en")
+        bl = normalize_lang_code(back_lang, "fa")
+        return self._db.create_deck_file_from_text(deck_name, content, fl, bl)
 
     def add_card(
         self,
@@ -126,9 +319,12 @@ class FlipPopAPI:
         example: str = "",
         tag: str = "Manual",
     ):
-        ok = self._db.add_card(front, back, extra, front_lang, back_lang, tag, synonyms, example)
-        if ok:
-            threading.Thread(target=get_audio_data_url, args=(front, front_lang), daemon=True).start()
+        fl = normalize_lang_code(front_lang, "en")
+        bl = normalize_lang_code(back_lang, "fa")
+        ok = self._db.add_card(front, back, extra, fl, bl, tag, synonyms, example)
+        if ok and is_text_lang_compatible(front, fl):
+            persona = self._db.get_setting("voice_persona", "female")
+            threading.Thread(target=get_audio_data_url, args=(front, fl, persona), daemon=True).start()
         return ok
 
     def list_cards(self, query: str = "", deck_filter: str = ""):
@@ -138,18 +334,35 @@ class FlipPopAPI:
         self._db.delete_card(card_id)
         return True
 
-    def speak(self, text: str, lang: str = "en"):
-        return get_audio_data_url(text, lang)
+    def speak(self, text: str, lang: str = "en", force: bool = False):
+        canon_lang = normalize_lang_code(lang, self._db.get_setting("default_front_lang", "en"))
+        if not force and not is_text_lang_compatible(text, canon_lang):
+            return {
+                "ok": False,
+                "mismatch": True,
+                "lang": canon_lang,
+                "detected_script": detect_script_family(text),
+            }
+        persona = self._db.get_setting("voice_persona", "female")
+        return get_audio_data_url(text, canon_lang, persona)
 
-    def translate_multi(self, text: str, sl: str, tl: str):
-        primary = translate_text(text, sl, tl)
-        third = next((c for c in ("de", "en", "fa") if c not in (sl, tl)), None)
-        secondary = translate_text(text, sl, third) if (primary and third) else ""
-        return {"primary": primary, "secondary": secondary or ""}
+    def translate_multi(self, text: str, sl: str, tl: str, extra_l: str = ""):
+        sl_c = normalize_lang_code(sl, "en")
+        tl_c = normalize_lang_code(tl, "fa")
+        primary = translate_text(text, sl_c, tl_c)
+        secondary = ""
+        third_enabled = self._db.get_setting("third_lang_enabled", "0") == "1"
+        if primary and third_enabled and extra_l:
+            ex_c = normalize_lang_code(extra_l, "")
+            if ex_c and ex_c not in (sl_c, tl_c):
+                secondary = translate_text(text, sl_c, ex_c) or ""
+        return {"primary": primary, "secondary": secondary}
 
     def import_text_content(self, filename: str, content: str, front_lang: str = "en", back_lang: str = "fa"):
         tag = Path(filename or "Imported").stem
-        return self._db.import_text_lines((content or "").splitlines(), tag, front_lang, back_lang)
+        fl = normalize_lang_code(front_lang, "en")
+        bl = normalize_lang_code(back_lang, "fa")
+        return self._db.import_text_lines((content or "").splitlines(), tag, fl, bl)
 
     def pick_watch_folder(self):
         selected = ""
@@ -166,19 +379,44 @@ class FlipPopAPI:
         if not selected:
             return ""
         self._db.set_setting("watch_folder", selected)
-        self._db.sync_watch_folder(force=True)
+        self._sync_if_needed(force=True)
         return selected
 
     def open_url(self, url: str):
         webbrowser.open(url)
         return True
 
-    def _build_popup_payload(self, card: dict) -> dict:
+    def _build_popup_payload(self, card: dict, advance_bidir: bool = True) -> dict:
+        card_order = self._db.get_setting("card_order", "bidirectional")
+        if card_order == "front_first":
+            show_back = False
+        elif card_order == "back_first":
+            show_back = True
+        else:
+            # Bidirectional: use persisted reverse on reviewed cards, alternate cleanly on new cards
+            if int(card.get("reps", 0)) > 0:
+                show_back = bool(card.get("reverse", 0))
+            else:
+                if advance_bidir:
+                    self._bidir_toggle = not self._bidir_toggle
+                show_back = self._bidir_toggle
+
+        c_fl = normalize_lang_code(card.get("front_lang", "en"), "en")
+        c_bl = normalize_lang_code(card.get("back_lang", "fa"), "fa")
+        voice_mismatch = (not is_text_lang_compatible(card.get("front", ""), c_fl)) or (
+            not is_text_lang_compatible(card.get("back", ""), c_bl)
+        )
+
         return {
             "card": card,
+            "show_back_first": show_back,
+            "card_order": card_order,
+            "voice_mismatch": voice_mismatch,
             "ui_lang": self._db.get_setting("ui_lang", "en"),
+            "theme": self._db.get_setting("theme", "light"),
             "read_sec": self._db.get_setting("read_sec", "3"),
             "auto_hide": self._db.get_setting("auto_hide", "1") == "1",
+            "third_lang_enabled": self._db.get_setting("third_lang_enabled", "0") == "1",
             "can_prev": self._history_pos > 0,
         }
 
@@ -191,10 +429,21 @@ class FlipPopAPI:
             self._history.pop(0)
         self._history_pos = len(self._history) - 1
 
+    def _place_popup_window(self, hwnd: int):
+        if not hwnd:
+            return
+        style_popup_window_win32(hwnd, corner_radius_logical=16)
+        if self._custom_popup_pos and is_pos_on_desktop(self._custom_popup_pos[0], self._custom_popup_pos[1]):
+            move_hwnd_clamped(hwnd, self._custom_popup_pos[0], self._custom_popup_pos[1], show=True)
+        else:
+            position_hwnd_safely(hwnd, margin_logical=18)
+
     def show_card_now(self):
-        self._db.sync_watch_folder()
+        self._sync_if_needed()
         if self._popup_open:
-            self._push_settings_to_popup()
+            self._push_settings_to_popup(reload_card=True)
+            self._popup_win.show()
+            self._place_popup_window(self._ensure_popup_hwnd())
             return True
         card = self._db.pick_next_card()
         if not card:
@@ -209,13 +458,17 @@ class FlipPopAPI:
             return None
         self._history_pos -= 1
         card = self._db.get_card_by_id(self._history[self._history_pos])
-        return self._build_popup_payload(card) if card else None
+        if card:
+            self._current_card_id = card["id"]
+            return self._build_popup_payload(card)
+        return None
 
     def next_card(self, current_id: int):
         if self._history_pos < len(self._history) - 1:
             self._history_pos += 1
             card = self._db.get_card_by_id(self._history[self._history_pos])
             if card:
+                self._current_card_id = card["id"]
                 return self._build_popup_payload(card)
 
         self._seen_in_cycle.add(int(current_id))
@@ -227,13 +480,30 @@ class FlipPopAPI:
             return None
         self._seen_in_cycle.add(card["id"])
         self._record_history(card["id"])
+        self._current_card_id = card["id"]
         return self._build_popup_payload(card)
 
     def _display_popup(self, card: dict):
         self._popup_open = True
+        self._current_card_id = card["id"]
         payload = self._build_popup_payload(card)
+
+        try:
+            self._popup_win.evaluate_js(f"if(window.loadCard) window.loadCard({json.dumps(payload, ensure_ascii=False)});")
+        except Exception:
+            pass
+
+        if self._custom_popup_pos and is_pos_on_desktop(self._custom_popup_pos[0], self._custom_popup_pos[1]):
+            px, py = self._custom_popup_pos
+        else:
+            px, py = get_popup_position(POPUP_W, POPUP_H)
+        try:
+            self._popup_win.move(px, py)
+        except Exception:
+            pass
+
         self._popup_win.show()
-        self._popup_win.evaluate_js(f"window.loadCard({json.dumps(payload, ensure_ascii=False)})")
+        self._place_popup_window(self._ensure_popup_hwnd())
 
     def submit_review(self, card_id: int, rating: int):
         self._db.review_card(card_id, int(rating))
@@ -250,13 +520,19 @@ class FlipPopAPI:
             if nxt:
                 self._seen_in_cycle.add(nxt["id"])
                 self._record_history(nxt["id"])
+                self._current_card_id = nxt["id"]
             return {"auto_hide": False, "next_payload": self._build_popup_payload(nxt) if nxt else None}
         return {"auto_hide": True}
 
     def finish_popup(self):
         self._popup_open = False
+        self._current_card_id = None
         if self._popup_win:
-            self._popup_win.hide()
+            try:
+                self._popup_win.hide()
+                self._popup_win.move(-32000, -32000)
+            except Exception:
+                pass
         if self._main_win:
             try:
                 self._main_win.evaluate_js("if(window.refreshAll) refreshAll();")
@@ -284,19 +560,26 @@ class FlipPopAPI:
 
     def quit_app(self):
         self._stop_event.set()
+        self._popup_open = False
         if self._ipc_sock:
             try:
                 self._ipc_sock.close()
             except Exception:
                 pass
-        if self._popup_win:
-            self._popup_win.destroy()
-        if self._main_win:
-            self._main_win.destroy()
+        self._db.close()
+        for win in (self._popup_win, self._main_win):
+            if win:
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+        threading.Timer(0.25, lambda: os._exit(0)).start()
+        return True
 
     def _ipc_listener(self):
         try:
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             srv.bind((IPC_HOST, IPC_PORT))
             srv.listen(4)
             srv.settimeout(1.0)
@@ -321,7 +604,7 @@ class FlipPopAPI:
             return
         while not self._stop_event.is_set():
             try:
-                self._db.sync_watch_folder()
+                self._sync_if_needed()
                 now = time.time()
                 next_ts = float(self._db.get_setting("next_popup_ts", "0"))
                 idle_limit = float(self._db.get_setting("idle_limit_sec", "180"))
@@ -337,47 +620,75 @@ class FlipPopAPI:
 
 
 def main():
+    enable_dpi_awareness()
     set_app_user_model_id()
+
     silent = "--silent" in sys.argv
     if try_wake_existing_instance(silent):
+        sys.exit(0)
+
+    _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, APP_MUTEX)
+    if ctypes.windll.kernel32.GetLastError() == 183:
         sys.exit(0)
 
     db = VocabDB(DB_PATH)
     db.sync_watch_folder(force=True)
     api = FlipPopAPI(db)
 
+    initial_theme = db.get_setting("theme", "light")
+    bg_hex = THEME_BG_HEX.get(initial_theme, THEME_BG_HEX["light"])
+
     font_css = build_yekan_bakh_font_css()
     logo_url = build_logo_data_url()
     logo_html = f'<img src="{logo_url}" alt="FlipPop" />' if logo_url else "✦"
     ico_path = ensure_clean_ico()
+    langs_json = json.dumps(LANGUAGES, ensure_ascii=False)
+    i18n_json = json.dumps(I18N, ensure_ascii=False)
 
-    dash_html = DASHBOARD_HTML.replace("__FONT_FACE__", font_css).replace("__LOGO_HTML__", logo_html)
-    pop_html = POPUP_HTML.replace("__FONT_FACE__", font_css)
+    dash_html = (
+        DASHBOARD_HTML
+        .replace("__FONT_FACE__", font_css)
+        .replace("__LOGO_HTML__", logo_html)
+        .replace("__LANGUAGES_JSON__", langs_json)
+        .replace("__I18N_JSON__", i18n_json)
+        .replace("__GITHUB_URL__", APP_GITHUB)
+        .replace("__PRO_URL__", APP_PRO_URL)
+    )
+    pop_html = (
+        POPUP_HTML
+        .replace("__FONT_FACE__", font_css)
+        .replace("__I18N_JSON__", i18n_json)
+    )
 
-    px, py = get_popup_position(455, 355)
     main_title = f"{APP_NAME} — by {APP_AUTHOR}"
+    dash_w, dash_h, dash_x, dash_y = get_optimal_dashboard_geometry(preferred_w=620, preferred_h=730)
 
     main_win = webview.create_window(
         main_title,
         html=dash_html,
         js_api=api,
-        width=570,
-        height=760,
-        min_size=(490, 640),
+        width=dash_w,
+        height=dash_h,
+        x=dash_x,
+        y=dash_y,
+        min_size=(min(540, dash_w), min(640, dash_h)),
+        background_color=bg_hex,
         resizable=True,
         hidden=silent,
     )
+
     popup_win = webview.create_window(
-        "FlipPop Card",
+        POPUP_TITLE,
         html=pop_html,
         js_api=api,
-        width=455,
-        height=355,
-        x=px,
-        y=py,
+        width=POPUP_W,
+        height=POPUP_H,
+        x=-32000,
+        y=-32000,
         frameless=True,
         on_top=True,
-        transparent=True,
+        transparent=False,
+        background_color=bg_hex,
         resizable=False,
         easy_drag=False,
         hidden=True,
