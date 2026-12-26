@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+build/
+dist/
+installer/
+*.spec
+*.db
+*.log
+logo.webp
+menschen_l14.txt
+YekanBakh*

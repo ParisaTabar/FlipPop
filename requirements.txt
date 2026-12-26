@@ -1,0 +1,3 @@
+pywebview
+edge-tts
+pillow
