@@ -680,7 +680,7 @@ input:checked + .slider:before { transform: translateX(18px); }
       </div>
 
       <div class="row" style="margin-bottom:7px;">
-        <input id="inpSearch" type="text" style="flex:1" placeholder="Search cards..." oninput="loadCards()" />
+        <input id="inpSearch" type="text" style="flex:1" placeholder="Search words..." oninput="loadCards()" />
         <select id="filterDeck" style="width:170px;" onchange="refreshListAndLeitner()">
           <option value="">All Decks</option>
         </select>
@@ -809,12 +809,12 @@ input:checked + .slider:before { transform: translateX(18px); }
         <div class="setting-row">
           <div>
             <div class="setting-lbl-wrap">
-              <span data-i18n="pauseSchedLbl">Pause Auto Popups</span>
-              <button type="button" class="info-btn" onclick="openHelp(event,'pause')">!</button>
+              <span data-i18n="autoPopupLbl">Automatic Card Popups</span>
+              <button type="button" class="info-btn" onclick="openHelp(event,'autoPopup')">!</button>
             </div>
-            <div class="setting-sub" data-i18n="pauseSchedSub">Keeps your exact progress & resumes after Windows restart</div>
+            <div class="setting-sub" data-i18n="autoPopupSub">Turning OFF pauses popups for this session; progress stays saved and resumes after Windows restart</div>
           </div>
-          <label class="switch"><input id="cfgPaused" type="checkbox" onchange="liveSyncSettings()" /><span class="slider"></span></label>
+          <label class="switch"><input id="cfgAutoPopup" type="checkbox" checked onchange="liveSyncSettings()" /><span class="slider"></span></label>
         </div>
         <div class="setting-row">
           <span data-i18n="autostartLbl">Start automatically with Windows</span>
@@ -1036,9 +1036,9 @@ const HELP_TIPS = {
       title: "Tricky Words & Mastery Goal",
       body: "If you miss a word repeatedly, FlipPop highlights or archives it so you don't waste energy. Mastery Goal sets how many months of solid memory a word needs to reach Box 6."
     },
-    pause: {
-      title: "Pause Auto Popups Safely",
-      body: "Pauses automatic floating cards during this session without resetting your boxes, streaks, or word order. Automatic popups resume cleanly next time Windows starts."
+    autoPopup: {
+      title: "Automatic Card Popups",
+      body: "ON by default so cards appear automatically at your chosen interval. Turning this OFF pauses popups for this session without resetting your boxes, streaks, or word order — and it resumes automatically next time Windows starts."
     }
   },
   de: {
@@ -1070,9 +1070,9 @@ const HELP_TIPS = {
       title: "Knifflige Wörter & Meisterziel",
       body: "Wörter mit vielen Fehlversuchen werden automatisch markiert oder archiviert, damit sie dich nicht ausbremsen. Das Meisterziel legt fest, ab wann ein Wort in Box 6 landet."
     },
-    pause: {
-      title: "Auto-Popups sicher pausieren",
-      body: "Pausiert automatische Karten in dieser Sitzung, ohne deine Boxen, Serien oder Reihenfolge zurückzusetzen. Nach einem Windows-Neustart geht es automatisch weiter."
+    autoPopup: {
+      title: "Automatische Karten-Popups",
+      body: "Standardmäßig aktiv, damit Karten automatisch erscheinen. Beim Ausschalten werden Popups nur für diese Sitzung pausiert — Boxen, Serien und Reihenfolge bleiben vollständig erhalten und starten nach einem Windows-Neustart automatisch weiter."
     }
   },
   fa: {
@@ -1104,9 +1104,9 @@ const HELP_TIPS = {
       title: "مدیریت لغات سخت و هدف تسلط",
       body: "اگر لغتی چند بار پشت سر هم فراموش شود، برنامه آن را علامت‌گذاری یا بایگانی می‌کند تا وقتتان هدر نرود. هدف تسلط تعیین می‌کند لغت پس از چند ماه ماندگاری وارد جعبه ۶ (حفظ کامل) شود."
     },
-    pause: {
-      title: "توقف موقت بدون ریست شدن",
-      body: "نمایش خودکار کارت‌ها را فقط در همین نشست متوقف می‌کند؛ ترتیب جعبه‌های لایتنر و پیشرفت حافظه کاملاً دست‌نخورده می‌ماند و با روشن شدن مجدد ویندوز خودکار ادامه پیدا می‌کند."
+    autoPopup: {
+      title: "نمایش خودکار کارت‌ها",
+      body: "به‌طور پیش‌فرض روشن است تا کارت‌ها طبق زمان‌بندی روی صفحه بیایند. با خاموش کردن این گزینه، نمایش خودکار فقط در همین نشست متوقف می‌شود؛ ترتیب جعبه‌های لایتنر و پیشرفت حافظه کاملاً دست‌نخورده می‌ماند و پس از ری‌استارت ویندوز دوباره خودکار فعال می‌شود."
     }
   }
 };
@@ -1146,8 +1146,8 @@ const I18N = {
     leechLbl: "Tricky Words & Mastery Goal", leechSub: "Flag or archive stubborn words & Box 6 threshold",
     leechFlag: "Highlight", leechSuspend: "Archive",
     m180: "6 mos", m270: "9 mos", m365: "1 yr",
-    pauseSchedLbl: "Pause Auto Popups",
-    pauseSchedSub: "Keeps your exact progress & resumes after Windows restart",
+    autoPopupLbl: "Automatic Card Popups",
+    autoPopupSub: "Turning OFF pauses popups for this session; progress stays saved and resumes after Windows restart",
     autostartLbl: "Start automatically with Windows", folderLbl: "Auto-Sync Folder (.txt & Subfolders)", folderSub: "Put separate deck files (e.g. A1.txt, A2.txt) here",
     saveSettings: "Save Settings", quit: "Quit", testNow: "Show Card Now", runBg: "Hide to Background",
     impTitle: "Add Words via AI Prompt or .txt",
@@ -1225,8 +1225,8 @@ const I18N = {
     leechLbl: "Knifflige Wörter & Meisterziel", leechSub: "Schwierige Wörter markieren/archivieren & Box-6-Ziel",
     leechFlag: "Markieren", leechSuspend: "Archivieren",
     m180: "6 Mon.", m270: "9 Mon.", m365: "1 Jahr",
-    pauseSchedLbl: "Auto-Popups pausieren",
-    pauseSchedSub: "Behält deinen Fortschritt & startet nach Windows-Neustart wieder",
+    autoPopupLbl: "Automatische Karten-Popups",
+    autoPopupSub: "Aus pausiert Popups nur für diese Sitzung; Fortschritt bleibt erhalten und startet nach Neustart wieder",
     autostartLbl: "Automatisch mit Windows starten", folderLbl: "Auto-Sync-Ordner (.txt & Unterordner)", folderSub: "Lege getrennte Stapel-Dateien hier ab",
     saveSettings: "Speichern", quit: "Beenden", testNow: "Karte jetzt zeigen", runBg: "Im Hintergrund ausführen",
     impTitle: "Wörter per AI-Prompt oder .txt",
@@ -1304,8 +1304,8 @@ const I18N = {
     leechLbl: "مدیریت لغات سخت و هدف تسلط", leechSub: "علامت‌گذاری یا بایگانی لغات سخت و آستانه جعبه ۶",
     leechFlag: "برچسب", leechSuspend: "بایگانی",
     m180: "۶ ماه", m270: "۹ ماه", m365: "۱ سال",
-    pauseSchedLbl: "توقف موقت نمایش خودکار کارت‌ها",
-    pauseSchedSub: "پیشرفت و ترتیب جعبه‌ها حفظ می‌شود و پس از ری‌استارت ویندوز خودکار ادامه می‌یابد",
+    autoPopupLbl: "نمایش خودکار کارت‌ها",
+    autoPopupSub: "با خاموش کردن، فقط در این نشست متوقف می‌شود؛ ترتیب جعبه‌ها حفظ شده و پس از ری‌استارت ویندوز خودکار ادامه می‌یابد",
     autostartLbl: "اجرای خودکار با روشن شدن ویندوز", folderLbl: "پوشه همگام‌سازی فایل‌ها (.txt و زیرپوشه‌ها)", folderSub: "فایل‌های دسته‌های مختلف (مثل A1.txt) را اینجا قرار دهید",
     saveSettings: "ذخیره تنظیمات", quit: "خروج کامل", testNow: "نمایش کارت الان", runBg: "رفتن به پس‌زمینه",
     impTitle: "افزودن لغت با پرامپت AI یا فایل .txt",
@@ -1732,7 +1732,8 @@ async function refreshAll() {
   document.getElementById("cfgPersona").value = cfg.voice_persona || "female";
   document.getElementById("cfgAutoHide").checked = (cfg.auto_hide ?? "1") === "1";
   document.getElementById("cfgAutostart").checked = !!cfg.autostart;
-  document.getElementById("cfgPaused").checked = (cfg.scheduler_paused || "0") === "1";
+  // Positive toggle: ON (checked) = auto popups active (scheduler_paused !== "1")
+  document.getElementById("cfgAutoPopup").checked = (cfg.scheduler_paused || "0") !== "1";
 
   document.getElementById("cfgMemoryMode").value = cfg.memory_mode || "fsrs6";
   document.getElementById("cfgClassicProfile").value = cfg.classic_profile || "extended";
@@ -1765,7 +1766,8 @@ function collectSettingsPayload() {
     voice_persona: document.getElementById("cfgPersona").value || "female",
     auto_hide: document.getElementById("cfgAutoHide").checked ? "1" : "0",
     autostart: document.getElementById("cfgAutostart").checked,
-    scheduler_paused: document.getElementById("cfgPaused").checked ? "1" : "0",
+    // Positive toggle inverted back to backend flag: checked -> "0" (running), unchecked -> "1" (paused)
+    scheduler_paused: document.getElementById("cfgAutoPopup").checked ? "0" : "1",
     third_lang_enabled: document.getElementById("chkThirdLang").checked ? "1" : "0",
     default_front_lang: document.getElementById("frontLang").value,
     default_back_lang: document.getElementById("backLang").value,
