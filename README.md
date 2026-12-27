@@ -10,7 +10,7 @@ Created by **[Parisa Tabar](https://github.com/ParisaTabar)**.
 - **Neural Audio + Offline Cache:** High-quality voices for English, German, and Persian cached locally with offline Windows SAPI fallback.
 - **Levels & Auto-Sync Folder:** Organize separate `.txt` files or subfolders by level, toggle active decks, set priority order, or paste AI prompt outputs directly to create `.txt` decks.
 - **Trilingual UI:** English by default, with live switching to German (`DE`) and Persian (`FA` RTL).
-![Uploading image.png…]()
+![Uploading fp.png…]()
 
 ## Run from Source
 ```bash
