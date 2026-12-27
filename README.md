@@ -40,6 +40,7 @@ python FlipPop.py
 
 ## Windows Installer
 
+<<<<<<< HEAD
 Download `FlipPop_Setup.exe` from the [Releases](https://github.com/ParisaTabar/FlipPop/releases) page.
 
 ## Build Installer Locally (Windows)
@@ -48,3 +49,6 @@ Download `FlipPop_Setup.exe` from the [Releases](https://github.com/ParisaTabar/
 python -m PyInstaller --clean -y FlipPop.spec
 "C:\Program Files (x86)\Inno Setup 7\ISCC.exe" FlipPop.iss
 ```
+=======
+
+>>>>>>> a3e87263084bec056bbfb6d712a8e3c1f2572c2f
