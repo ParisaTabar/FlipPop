@@ -19,3 +19,4 @@ python FlipPop.py
 Windows Installer
 Download FlipPop_Setup.exe from the Releases page.
 
+![Uploading image.png…]()
