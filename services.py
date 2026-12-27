@@ -12,7 +12,6 @@ import time
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
-from functools import lru_cache
 
 from config import (
     AUDIO_CACHE,
@@ -30,9 +29,15 @@ except ImportError:
 
 _ONLINE_CACHE = {"ts": 0.0, "val": True}
 _CACHE_LOCK = threading.Lock()
+
 _MEM_AUDIO_LOCK = threading.Lock()
-_MEM_AUDIO_CACHE = OrderedDict()  # In-memory LRU for 0ms repeat playback
-_MEM_AUDIO_MAX = 48
+_MEM_AUDIO_CACHE = OrderedDict()  # In-memory LRU for 0ms repeat playback (word + example + 3rd lang)
+_MEM_AUDIO_MAX = 64
+
+_TR_CACHE_LOCK = threading.Lock()
+_TR_CACHE = OrderedDict()         # Bounded translation cache (never caches None/offline failures)
+_TR_CACHE_MAX = 512
+
 _SAPI_LOCK = threading.Lock()
 _SAPI_PROC = None
 
@@ -52,24 +57,55 @@ def is_online(ttl: float = 15.0, timeout: float = 1.2) -> bool:
 
 
 def _mark_offline_briefly():
-    """Avoids repeated 8s network timeouts if internet just dropped."""
+    """Avoids repeated network timeouts if internet just dropped."""
     _ONLINE_CACHE["val"] = False
     _ONLINE_CACHE["ts"] = time.time()
 
 
-def clean_for_speech(text: str) -> str:
-    return re.sub(r"\([^)]*\)", "", text or "").strip()
+def _adjust_rate_percent(rate_str: str, delta: int) -> str:
+    try:
+        base = int(str(rate_str).replace("%", "").strip())
+    except ValueError:
+        base = 0
+    val = max(-25, min(25, base + int(delta)))
+    return f"{val:+d}%"
 
 
-def prepare_sentence_prosody(text: str) -> str:
+def clean_for_speech(text: str, is_sentence: bool = False) -> str:
+    """
+    Cleans text for natural TTS:
+    - Words/terms: strips parenthetical grammar/plural/romanization tags like (-en), (m), (apāto).
+    - Example sentences: preserves natural parenthetical context, removes only short grammar markers & quotes.
+    """
+    t = (text or "").strip()
+    if not t:
+        return ""
+    t = t.strip(" \t\r\n\"'“”«»")
+    t = re.sub(r"^[≈•\-–—]+\s*", "", t)
+
+    if is_sentence:
+        # Remove only short grammar markers like (-en), (pl.), (m), (f), (n)
+        t = re.sub(r"\s*\((?:[-–][a-zA-ZäöüßÄÖÜ]{1,5}|[mfn]|pl\.?|sg\.?|-)\)", "", t, flags=re.IGNORECASE)
+        t = re.sub(r"\s*\|\s*", ". ", t)
+    else:
+        t = re.sub(r"\([^)]*\)", "", t)
+        t = re.sub(r"\[[^\]]*\]", "", t)
+        t = re.sub(r"\s*[|/]\s*", ", ", t)
+
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def prepare_sentence_prosody(text: str, is_sentence: bool = False) -> str:
     """Normalizes punctuation spacing so neural & SAPI voices pause naturally in sentences."""
-    t = clean_for_speech(text)
+    t = clean_for_speech(text, is_sentence=is_sentence)
     if not t:
         return ""
     t = re.sub(r"\s*([,;،؛:])\s*", r"\1 ", t)
     t = re.sub(r"\s*([—–])\s*", ", ", t)
+    t = re.sub(r"\s*([.!?؟])\s*", r"\1 ", t)
     t = re.sub(r"\s+", " ", t).strip()
-    if len(t.split()) >= 3 and t[-1] not in ".!?؟":
+    if (is_sentence or len(t.split()) >= 3) and t[-1] not in ".!?؟":
         t += "."
     return t
 
@@ -102,9 +138,10 @@ def _enforce_audio_cache_limit():
     """LRU eviction & stale .tmp cleanup in background so audio_cache stays lean."""
     with _CACHE_LOCK:
         try:
+            now = time.time()
             for tmp in AUDIO_CACHE.glob("*.tmp"):
                 try:
-                    if time.time() - tmp.stat().st_mtime > 60:
+                    if now - tmp.stat().st_mtime > 60:
                         tmp.unlink()
                 except OSError:
                     pass
@@ -144,14 +181,15 @@ def _stop_active_sapi():
         _SAPI_PROC = None
 
 
-def speak_sapi_fallback(text: str, lang: str, persona: str = "female"):
+def speak_sapi_fallback(text: str, lang: str, persona: str = "female", is_sentence: bool = False):
     """100% Offline Windows SAPI5 fallback with smooth SSML prosody and no overlapping speech."""
-    clean = prepare_sentence_prosody(text)
+    clean = prepare_sentence_prosody(text, is_sentence=is_sentence)
     if not clean:
         return
     prof = get_voice_profile(lang, persona)
     sapi_lang = prof["sapi"]
     gender = "Female" if prof["gender"] == "female" else "Male"
+    sapi_rate = max(-10, min(10, int(prof["sapi_rate"]) - (1 if is_sentence else 0)))
 
     body = _build_sapi_ssml_body(clean)
     ssml = (
@@ -164,7 +202,7 @@ def speak_sapi_fallback(text: str, lang: str, persona: str = "female"):
         f"$v = $s.GetInstalledVoices() | Where-Object {{ $_.VoiceInfo.Culture.Name -like '{sapi_lang}*' -and $_.VoiceInfo.Gender -eq '{gender}' }} | Select-Object -First 1; "
         f"if (-not $v) {{ $v = $s.GetInstalledVoices() | Where-Object {{ $_.VoiceInfo.Culture.Name -like '{sapi_lang}*' }} | Select-Object -First 1 }}; "
         "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
-        f"$s.Rate = {prof['sapi_rate']}; "
+        f"$s.Rate = {sapi_rate}; "
         f"$s.SpeakSsml('{ssml}');"
     )
 
@@ -178,7 +216,7 @@ def speak_sapi_fallback(text: str, lang: str, persona: str = "female"):
             )
             with _SAPI_LOCK:
                 _SAPI_PROC = proc
-            proc.wait(timeout=15)
+            proc.wait(timeout=18 if is_sentence else 14)
         except Exception:
             _stop_active_sapi()
 
@@ -195,7 +233,7 @@ def _synthesize_edge_atomic(clean: str, voice: str, rate: str, pitch: str, mp3_p
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         comm = edge_tts.Communicate(clean, voice, rate=rate, pitch=pitch)
-        loop.run_until_complete(asyncio.wait_for(comm.save(str(tmp_path)), timeout=7.5))
+        loop.run_until_complete(asyncio.wait_for(comm.save(str(tmp_path)), timeout=8.0))
         if tmp_path.exists() and tmp_path.stat().st_size > 200:
             os.replace(tmp_path, mp3_path)
             return True
@@ -217,16 +255,23 @@ def _synthesize_edge_atomic(clean: str, voice: str, rate: str, pitch: str, mp3_p
     return False
 
 
-def get_audio_data_url(text: str, lang: str = "en", persona: str = "female") -> dict:
-    clean = prepare_sentence_prosody(text)
+def get_audio_data_url(text: str, lang: str = "en", persona: str = "female", is_sentence: bool = False) -> dict:
+    clean = prepare_sentence_prosody(text, is_sentence=is_sentence)
     if not clean:
         return {"ok": False}
 
     prof = get_voice_profile(lang, persona)
     canon_lang = prof["lang"]
     voice = prof["voice"]
+    # Gently slow example sentences (-4%) for clear learner articulation & natural cadence
+    eff_rate = _adjust_rate_percent(prof["rate"], -4) if is_sentence else prof["rate"]
+    eff_pitch = prof["pitch"]
+    mode_tag = "sent" if is_sentence else "word"
 
-    key_raw = f"{VOICE_CACHE_VERSION}|{canon_lang}|{prof['persona']}|{voice}|{prof['rate']}|{prof['pitch']}|{clean.lower()}"
+    key_raw = (
+        f"{VOICE_CACHE_VERSION}|{mode_tag}|{canon_lang}|{prof['persona']}|"
+        f"{voice}|{eff_rate}|{eff_pitch}|{clean.lower()}"
+    )
     key = hashlib.sha1(key_raw.encode("utf-8")).hexdigest()[:18]
 
     # 1. Instant RAM cache hit
@@ -238,11 +283,11 @@ def get_audio_data_url(text: str, lang: str = "en", persona: str = "female") -> 
 
     # 2. Disk cache miss -> online neural synthesis
     if not mp3_path.exists() and edge_tts is not None and is_online():
-        ok = _synthesize_edge_atomic(clean, voice, prof["rate"], prof["pitch"], mp3_path)
+        ok = _synthesize_edge_atomic(clean, voice, eff_rate, eff_pitch, mp3_path)
         if not ok and is_online():
             fallback_voice = LANGUAGES[canon_lang].get(prof["gender"], LANGUAGES[canon_lang]["female"])
             if fallback_voice != voice:
-                ok = _synthesize_edge_atomic(clean, fallback_voice, prof["rate"], prof["pitch"], mp3_path)
+                ok = _synthesize_edge_atomic(clean, fallback_voice, eff_rate, eff_pitch, mp3_path)
         if ok:
             threading.Thread(target=_enforce_audio_cache_limit, daemon=True).start()
 
@@ -258,29 +303,43 @@ def get_audio_data_url(text: str, lang: str = "en", persona: str = "female") -> 
         return {"ok": True, "mode": "audio", "data_url": data_url, "lang": canon_lang}
 
     # 4. Offline Windows SAPI5 fallback
-    speak_sapi_fallback(clean, canon_lang, prof["persona"])
+    speak_sapi_fallback(clean, canon_lang, prof["persona"], is_sentence=is_sentence)
     return {"ok": True, "mode": "sapi", "lang": canon_lang}
 
 
-@lru_cache(maxsize=512)
-def _translate_cached(clean: str, sl: str, tl: str):
-    if not is_online():
-        return None
-    try:
-        q = urllib.parse.quote(clean)
-        url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={sl}&tl={tl}&dt=t&q={q}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=4.5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return "".join(seg[0] for seg in data[0] if seg and seg[0])
-    except Exception:
-        return None
-
-
 def translate_text(text: str, sl: str = "en", tl: str = "fa"):
-    clean = clean_for_speech(text)
+    clean = clean_for_speech(text, is_sentence=False)
     sl_c = normalize_lang_code(sl, "en")
     tl_c = normalize_lang_code(tl, "fa")
     if not clean or sl_c == tl_c:
         return clean
-    return _translate_cached(clean, sl_c, tl_c)
+
+    cache_key = (clean.lower(), sl_c, tl_c)
+    with _TR_CACHE_LOCK:
+        hit = _TR_CACHE.get(cache_key)
+        if hit is not None:
+            _TR_CACHE.move_to_end(cache_key)
+            return hit
+
+    if not is_online():
+        return None
+
+    try:
+        q = urllib.parse.quote(clean)
+        url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={sl_c}&tl={tl_c}&dt=t&q={q}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=4.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            translated = "".join(seg[0] for seg in data[0] if seg and seg[0]).strip()
+            if translated:
+                with _TR_CACHE_LOCK:
+                    _TR_CACHE[cache_key] = translated
+                    _TR_CACHE.move_to_end(cache_key)
+                    while len(_TR_CACHE) > _TR_CACHE_MAX:
+                        _TR_CACHE.popitem(last=False)
+                return translated
+    except (OSError, TimeoutError):
+        _mark_offline_briefly()
+    except Exception:
+        pass
+    return None

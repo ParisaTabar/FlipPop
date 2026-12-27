@@ -2,6 +2,7 @@ import base64
 import ctypes
 import ctypes.wintypes
 import io
+import math
 import os
 import subprocess
 import sys
@@ -21,7 +22,7 @@ except ImportError:
     Image = None
 
 APP_NAME = "FlipPop"
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.4.0"
 APP_AUTHOR = "Parisa Tabar"
 APP_GITHUB = "https://github.com/ParisaTabar/FlipPop"
 APP_PRO_URL = "https://github.com/ParisaTabar/FlipPop#flippop-pro"
@@ -29,11 +30,45 @@ APP_USER_MODEL_ID = "ParisaTabar.FlipPop.Desktop.1"
 APP_MUTEX = "Global\\FlipPop_SingleInstance_Mutex_v1"
 IPC_PORT = 47831
 MAX_AUDIO_CACHE_MB = 80
-VOICE_CACHE_VERSION = "v3"
+VOICE_CACHE_VERSION = "v4"
+
+# Popup sizes (logical px) for default compact view & double-click maximized view
+POPUP_COMPACT_SIZE = (424, 338)
+POPUP_EXPANDED_SIZE = (660, 490)
+POPUP_CORNER_RADIUS = 14  # Matches CSS border-radius to eliminate corner artifacts
 
 THEME_BG_HEX = {
     "light": "#FAF8FF",
     "dark": "#141026",
+}
+
+# Official FSRS-6 default 21-parameter vector (w0..w20, trained on Open Spaced Repetition benchmark)
+FSRS6_DEFAULT_WEIGHTS = (
+    0.212, 1.2931, 2.3065, 8.2956,
+    6.4133, 0.8334, 3.0194, 0.001,
+    1.8722, 0.1666, 0.796, 1.4835,
+    0.0614, 0.2629, 1.6483, 0.6014,
+    1.8729, 0.5425, 0.0912, 0.0658,
+    0.1542,
+)
+DEFAULT_DESIRED_RETENTION = 0.85   # Optimal vocabulary retention-workload balance
+DEFAULT_MASTERY_DAYS = 180.0       # Stability (days) threshold for Box 6 (Mastered)
+LEECH_LAPSE_THRESHOLD = 6          # Auto-flag cards with >= 6 lapses as leeches
+
+# 6-Tier Visual Mastery Boxes (Single Source of Truth: dynamically derived from FSRS-6 Stability S)
+MASTERY_BOX_META = (
+    {"box": 1, "min_s": 0.0,   "max_s": 3.0,   "target_s": 1.2,   "color": "#ef4444"},
+    {"box": 2, "min_s": 3.0,   "max_s": 10.0,  "target_s": 5.5,   "color": "#f59e0b"},
+    {"box": 3, "min_s": 10.0,  "max_s": 30.0,  "target_s": 18.0,  "color": "#eab308"},
+    {"box": 4, "min_s": 30.0,  "max_s": 90.0,  "target_s": 50.0,  "color": "#10b981"},
+    {"box": 5, "min_s": 90.0,  "max_s": 180.0, "target_s": 125.0, "color": "#0ea5e9"},
+    {"box": 6, "min_s": 180.0, "max_s": None,  "target_s": 210.0, "color": "#8b5cf6"},
+)
+
+# Isolated Classic Leitner profiles (optional mode)
+LEITNER_CLASSIC_PROFILES = {
+    "extended":    (1, 3, 7, 14, 30, 90),  # Recommended classic spacing
+    "traditional": (1, 2, 4, 8, 16, 32),   # Traditional 1-2-4-8-16 + light maintenance
 }
 
 APP_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME
@@ -82,6 +117,59 @@ I18N = {
 }
 
 
+# ---------------------------------------------------------------------------
+# FSRS-6 Pure Math & Visual Mastery Box Helpers (Single Source of Truth)
+# ---------------------------------------------------------------------------
+def fsrs6_factor(w20: float = FSRS6_DEFAULT_WEIGHTS[20]) -> float:
+    decay = max(0.01, float(w20))
+    return math.pow(0.9, -1.0 / decay) - 1.0
+
+
+def fsrs6_retrievability(elapsed_days: float, stability: float, w20: float = FSRS6_DEFAULT_WEIGHTS[20]) -> float:
+    """Instantaneous recall probability R(t, S) in [0.0, 1.0] under FSRS-6."""
+    s = float(stability or 0.0)
+    if s <= 0.0:
+        return 0.0
+    t = max(0.0, float(elapsed_days))
+    decay = max(0.01, float(w20))
+    factor = fsrs6_factor(decay)
+    return max(0.0, min(1.0, math.pow(1.0 + factor * t / s, -decay)))
+
+
+def fsrs6_interval_days(desired_retention: float, stability: float, w20: float = FSRS6_DEFAULT_WEIGHTS[20]) -> float:
+    """Next review interval I(r, S) in days under FSRS-6."""
+    s = max(0.05, float(stability or 0.05))
+    r = max(0.70, min(0.98, float(desired_retention)))
+    decay = max(0.01, float(w20))
+    factor = fsrs6_factor(decay)
+    return max(0.0, (s / factor) * (math.pow(r, -1.0 / decay) - 1.0))
+
+
+def stability_to_mastery_box(
+    stability: float,
+    reps: int = 1,
+    state: str = "review",
+    mastery_days: float = DEFAULT_MASTERY_DAYS,
+) -> int:
+    """Derives visual mastery box (1..6) strictly from FSRS-6 stability without state drift."""
+    s = float(stability or 0.0)
+    m_days = max(90.0, float(mastery_days or DEFAULT_MASTERY_DAYS))
+    if reps <= 0 or state in ("new", "learning") or s < 3.0:
+        return 1
+    if s < 10.0:
+        return 2
+    if s < 30.0:
+        return 3
+    if s < 90.0:
+        return 4
+    if s < m_days:
+        return 5
+    return 6
+
+
+# ---------------------------------------------------------------------------
+# Language Normalization, Script Detection & Voice Profiles
+# ---------------------------------------------------------------------------
 def normalize_lang_code(lang_code: str, fallback: str = "en") -> str:
     if not lang_code:
         return fallback
@@ -174,6 +262,9 @@ def get_voice_profile(lang_code: str, persona: str = "female") -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Paths, DPI Awareness & Multi-Monitor Safe Win32 Geometry
+# ---------------------------------------------------------------------------
 def resource_path(filename: str) -> Path:
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return Path(sys._MEIPASS) / filename
@@ -189,6 +280,8 @@ def set_app_user_model_id():
 
 def enable_dpi_awareness():
     try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        ctypes.windll.user32.SetProcessDpiAwarenessContext.restype = ctypes.wintypes.BOOL
         ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
         try:
@@ -215,6 +308,15 @@ def get_dpi_scale(hwnd: int = 0) -> float:
         return 1.0
 
 
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.wintypes.DWORD),
+        ("rcMonitor", ctypes.wintypes.RECT),
+        ("rcWork", ctypes.wintypes.RECT),
+        ("dwFlags", ctypes.wintypes.DWORD),
+    ]
+
+
 def get_work_area_physical():
     user32 = ctypes.windll.user32
     user32.SystemParametersInfoW.argtypes = [
@@ -227,6 +329,28 @@ def get_work_area_physical():
     rect = ctypes.wintypes.RECT()
     user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
     return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+
+
+def get_monitor_work_area_for_hwnd(hwnd: int):
+    """Returns work area (left, top, right, bottom) in physical px for the monitor hosting hwnd."""
+    if not hwnd:
+        return get_work_area_physical()
+    try:
+        user32 = ctypes.windll.user32
+        user32.MonitorFromWindow.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.DWORD]
+        user32.MonitorFromWindow.restype = ctypes.wintypes.HMONITOR
+        user32.GetMonitorInfoW.argtypes = [ctypes.wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+        user32.GetMonitorInfoW.restype = ctypes.wintypes.BOOL
+        hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+        if hmon:
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                r = mi.rcWork
+                return int(r.left), int(r.top), int(r.right), int(r.bottom)
+    except Exception:
+        pass
+    return get_work_area_physical()
 
 
 def get_virtual_screen_physical():
@@ -254,9 +378,9 @@ def get_work_area_logical():
     )
 
 
-def get_optimal_dashboard_geometry(preferred_w: int = 620, preferred_h: int = 730):
+def get_optimal_dashboard_geometry(preferred_w: int = 660, preferred_h: int = 750):
     left, top, right, bottom = get_work_area_logical()
-    avail_w = max(520, right - left - 28)
+    avail_w = max(540, right - left - 28)
     avail_h = max(620, bottom - top - 28)
     w = min(preferred_w, avail_w)
     h = min(preferred_h, avail_h)
@@ -338,6 +462,22 @@ def get_hwnd_rect(hwnd: int):
     return None
 
 
+def _set_window_pos_typed(hwnd: int, x: int, y: int, w: int, h: int, flags: int) -> bool:
+    user32 = ctypes.windll.user32
+    user32.SetWindowPos.argtypes = [
+        ctypes.wintypes.HWND,
+        ctypes.wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = ctypes.wintypes.BOOL
+    HWND_TOPMOST = ctypes.wintypes.HWND(-1)
+    return bool(user32.SetWindowPos(hwnd, HWND_TOPMOST, int(x), int(y), int(w), int(h), flags))
+
+
 def move_hwnd_clamped(hwnd: int, x: int, y: int, show: bool = False):
     """Moves hwnd cleanly inside virtual desktop bounds using 64-bit safe SetWindowPos."""
     if not hwnd:
@@ -351,34 +491,66 @@ def move_hwnd_clamped(hwnd: int, x: int, y: int, show: bool = False):
         nx = min(max(int(x), vleft), max(vleft, vright - w))
         ny = min(max(int(y), vtop), max(vtop, vbottom - h))
 
-        user32 = ctypes.windll.user32
-        user32.SetWindowPos.argtypes = [
-            ctypes.wintypes.HWND,
-            ctypes.wintypes.HWND,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.wintypes.UINT,
-        ]
-        user32.SetWindowPos.restype = ctypes.wintypes.BOOL
-
-        HWND_TOPMOST = ctypes.wintypes.HWND(-1)
         flags = 0x0001 | 0x0010  # SWP_NOSIZE | SWP_NOACTIVATE
         if show:
             flags |= 0x0040  # SWP_SHOWWINDOW
-        user32.SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, 0, 0, flags)
+        _set_window_pos_typed(hwnd, nx, ny, 0, 0, flags)
         return nx, ny
+    except Exception:
+        return None
+
+
+def resize_and_clamp_hwnd(
+    hwnd: int,
+    logical_w: int,
+    logical_h: int,
+    corner_radius_logical: int = POPUP_CORNER_RADIUS,
+    anchor_center: bool = True,
+):
+    """
+    Smoothly resizes popup window (e.g. double-click maximize/restore), keeps it strictly inside
+    its current monitor's work area, and reapplies rounded corners cleanly without black artifacts.
+    """
+    if not hwnd:
+        return None
+    try:
+        info = get_hwnd_rect(hwnd)
+        if not info:
+            return None
+        cur_x, cur_y, cur_w, cur_h = info
+        scale = get_dpi_scale(hwnd)
+        m_left, m_top, m_right, m_bottom = get_monitor_work_area_for_hwnd(hwnd)
+        margin = int(14 * scale)
+
+        max_w = max(320, (m_right - m_left) - margin * 2)
+        max_h = max(240, (m_bottom - m_top) - margin * 2)
+        nw = min(int(logical_w * scale), max_w)
+        nh = min(int(logical_h * scale), max_h)
+
+        if anchor_center:
+            nx = cur_x + (cur_w - nw) // 2
+            ny = cur_y + (cur_h - nh) // 2
+        else:
+            nx = cur_x + (cur_w - nw)
+            ny = cur_y + (cur_h - nh)
+
+        nx = min(max(int(nx), m_left + margin), max(m_left + margin, m_right - nw - margin))
+        ny = min(max(int(ny), m_top + margin), max(m_top + margin, m_bottom - nh - margin))
+
+        flags = 0x0010 | 0x0040  # SWP_NOACTIVATE | SWP_SHOWWINDOW
+        _set_window_pos_typed(hwnd, nx, ny, nw, nh, flags)
+        style_popup_window_win32(hwnd, corner_radius_logical=corner_radius_logical)
+        return nx, ny, nw, nh
     except Exception:
         return None
 
 
 def is_pos_on_desktop(x: int, y: int, w: int = 300, h: int = 200) -> bool:
     vleft, vtop, vright, vbottom = get_virtual_screen_physical()
-    return (vleft <= x <= vright - 80) and (vtop <= y <= vbottom - 80)
+    return (vleft <= x <= vright - 100) and (vtop <= y <= vbottom - 100)
 
 
-def style_popup_window_win32(hwnd: int, corner_radius_logical: int = 16):
+def style_popup_window_win32(hwnd: int, corner_radius_logical: int = POPUP_CORNER_RADIUS):
     if not hwnd:
         return
     try:
@@ -408,12 +580,19 @@ def style_popup_window_win32(hwnd: int, corner_radius_logical: int = 16):
         ex_style = (ex_style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style)
 
+        # Disable DWM open/close transition animation flash
         val_one = ctypes.c_int(1)
         dwmapi.DwmSetWindowAttribute(hwnd, 3, ctypes.byref(val_one), ctypes.sizeof(val_one))
 
+        # Remove dark Win11 default border frame (DWMWA_BORDER_COLOR = 34, DWMWA_COLOR_NONE = 0xFFFFFFFE)
+        no_border = ctypes.c_uint(0xFFFFFFFE)
+        dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(no_border), ctypes.sizeof(no_border))
+
+        # Native Windows 11 rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2)
         val_round = ctypes.c_int(2)
         res = dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(val_round), ctypes.sizeof(val_round))
 
+        # Windows 10 fallback: exact rounded HRGN clip matching CSS border-radius
         if res != 0:
             rect = ctypes.wintypes.RECT()
             if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
@@ -454,6 +633,9 @@ def position_hwnd_safely(hwnd: int, margin_logical: int = 18) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# Logo, Icons, Fonts, Idle Detection & Windows Autostart
+# ---------------------------------------------------------------------------
 def _strip_outer_white_bg(img):
     rgba = img.convert("RGBA")
     rgba.thumbnail((256, 256))
@@ -577,10 +759,15 @@ class LASTINPUTINFO(ctypes.Structure):
 
 def get_idle_seconds() -> float:
     try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+        user32.GetLastInputInfo.restype = ctypes.wintypes.BOOL
+        kernel32.GetTickCount.restype = ctypes.wintypes.DWORD
         lii = LASTINPUTINFO()
         lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
-        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
-            tick = ctypes.windll.kernel32.GetTickCount()
+        if user32.GetLastInputInfo(ctypes.byref(lii)):
+            tick = kernel32.GetTickCount()
             return ((tick - lii.dwTime) & 0xFFFFFFFF) / 1000.0
     except Exception:
         pass

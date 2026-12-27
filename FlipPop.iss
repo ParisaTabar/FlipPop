@@ -1,7 +1,7 @@
 ; FlipPop Installer Script (Inno Setup 7.1.1 - 100% ASCII)
 
 #define MyAppName "FlipPop"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.4.0"
 #define MyAppPublisher "Parisa Tabar"
 #define MyAppURL "https://github.com/ParisaTabar/FlipPop"
 #define MyAppExeName "FlipPop.exe"
@@ -15,26 +15,31 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL=https://github.com/ParisaTabar
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}/releases
+VersionInfoVersion={#MyAppVersion}.0
+VersionInfoProductName={#MyAppName}
+VersionInfoProductVersion={#MyAppVersion}
+VersionInfoDescription={#MyAppName} Smart Floating Flashcards Setup
 AppMutex=Global\FlipPop_SingleInstance_Mutex_v1
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 DisableDirPage=auto
-SetupIconFile=C:\FlipPop\logo.ico
+SetupIconFile=logo.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
-OutputDir=C:\FlipPop\installer
+OutputDir=installer
 OutputBaseFilename=FlipPop_Setup
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 DisableWelcomePage=no
-WizardImageFile=C:\FlipPop\setup_banner.bmp
-WizardSmallImageFile=C:\FlipPop\setup_small.bmp
+WizardImageFile=setup_banner.bmp
+WizardSmallImageFile=setup_small.bmp
 WizardImageStretch=yes
 PrivilegesRequired=lowest
 CloseApplications=force
 CloseApplicationsFilter={#MyAppExeName}
+RestartApplications=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
@@ -46,11 +51,11 @@ Name: "desktopicon"; Description: "Create a FlipPop shortcut on the Desktop"; Gr
 Name: "autostart"; Description: "Start FlipPop automatically with Windows"; GroupDescription: "Startup:"
 
 [InstallDelete]
-; Clean previous bundled binaries on upgrade to avoid stale DLLs
+; Clean previous bundled binaries on upgrade to avoid stale DLLs (preserves user DB in LocalAppData)
 Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
-Source: "C:\FlipPop\dist\FlipPop\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\FlipPop\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
@@ -73,10 +78,14 @@ procedure StopAllFlipPopProcesses();
 var
   ResultCode: Integer;
 begin
-  { Kill packaged FlipPop.exe and its child WebView2 processes }
+  { Attempt graceful close first so SQLite WAL flushes cleanly }
+  Exec('taskkill.exe', '/IM FlipPop.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(250);
+
+  { Force-close packaged FlipPop.exe and any child WebView2 processes }
   Exec('taskkill.exe', '/F /IM FlipPop.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
-  { Also kill any lingering python.exe / pythonw.exe running FlipPop.py }
+  { Also stop any lingering python.exe / pythonw.exe running FlipPop.py }
   Exec(
     'powershell.exe',
     '-NoProfile -WindowStyle Hidden -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match ''FlipPop\.py'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"',
@@ -133,7 +142,7 @@ begin
     if DirExists(DataDir) then
     begin
       if UninstallSilent() or (MsgBox(
-        'Do you also want to delete all saved flashcards, decks, and settings in:' + #13#10 + DataDir,
+        'Do you also want to delete all saved flashcards, FSRS-6 review history, decks, and settings in:' + #13#10 + DataDir,
         mbConfirmation,
         MB_YESNO
       ) = IDYES) then
